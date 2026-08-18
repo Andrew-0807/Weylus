@@ -1,0 +1,9 @@
+{
+  "scripts": {
+    "build:release": "pwsh scripts/build_release.ps1"
+  },
+  "devDependencies": {
+    "lucide": "^1.31.0",
+    "typescript": "^7.0.2"
+  }
+}

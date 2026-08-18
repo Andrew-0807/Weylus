@@ -1,0 +1,55 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Weylus",
+  "version": "0.1.0",
+  "identifier": "com.weylus.desktop",
+  "build": {
+    "frontendDist": "../dist",
+    "devUrl": "http://localhost:1420",
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "panel",
+        "title": "Weylus",
+        "width": 720,
+        "height": 720,
+        "minWidth": 380,
+        "minHeight": 520,
+        "resizable": true,
+        "visible": false,
+        "decorations": true,
+        "transparent": true,
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["msi", "nsis"],
+    "icon": [
+      "icons/icon.png",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "webviewInstallMode": { "type": "downloadBootstrapper" },
+      "nsis": {
+        "installMode": "perMachine"
+      }
+    },
+    "resources": [
+      "resources/weylus-shell.apk",
+      "resources/driver/*",
+      "resources/adb/*"
+    ],
+    "longDescription": "Tray-resident Weylus control panel. Stream your PC to a tablet over USB or LAN.",
+    "shortDescription": "Weylus desktop agent"
+  },
+  "plugins": {}
+}

@@ -1,9 +1,9 @@
 use crate::capturable::Capturable;
 use crate::protocol::{KeyboardEvent, PointerEvent, WheelEvent};
 
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
 pub enum InputDeviceType {
-    AutoPilotDevice,
+    Dummy,
     UInputDevice,
     #[cfg(target_os = "windows")]
     WindowsInput,
@@ -14,5 +14,6 @@ pub trait InputDevice {
     fn send_pointer_event(&mut self, event: &PointerEvent);
     fn send_keyboard_event(&mut self, event: &KeyboardEvent);
     fn set_capturable(&mut self, capturable: Box<dyn Capturable>);
+    fn set_restore_cursor(&mut self, _restore: bool) {}
     fn device_type(&self) -> InputDeviceType;
 }

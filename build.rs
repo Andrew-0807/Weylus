@@ -1,5 +1,7 @@
 use std::env;
 use std::path::Path;
+#[cfg(target_os = "windows")]
+use std::path::PathBuf;
 use std::process::Command;
 
 fn build_ffmpeg(dist_dir: &Path, enable_libnpp: bool) {
@@ -34,6 +36,17 @@ fn main() {
         .canonicalize()
         .unwrap()
         .join(format!("dist_{}", target_os));
+
+    // On Windows, std::fs::canonicalize returns an extended-length `\\?\` verbatim
+    // path. The MSYS tools invoked by deps/build.sh (`install`) and the msvc
+    // toolchain (`cl`/`link`) both choke on the `\\?\` prefix and backslashes, so
+    // normalize to a plain forward-slash path that all of them accept.
+    #[cfg(target_os = "windows")]
+    let dist_dir = {
+        let s = dist_dir.to_string_lossy().replace('\\', "/");
+        let s = s.strip_prefix("//?/").map(str::to_string).unwrap_or(s);
+        PathBuf::from(s)
+    };
 
     let enable_libnpp = env::var("I_AM_BUILDING_THIS_AT_HOME_AND_WANT_LIBNPP").map_or(false, |v| {
         ["y", "yes", "true", "1"].contains(&v.to_lowercase().as_str())

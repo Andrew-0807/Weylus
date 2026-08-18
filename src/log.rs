@@ -54,12 +54,52 @@ pub fn get_log_level() -> tracing::Level {
     level
 }
 
+struct SafeStdout;
+
+impl Write for SafeStdout {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match std::io::stdout().write(buf) {
+            Ok(n) => Ok(n),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::BrokenPipe || e.raw_os_error() == Some(232) =>
+            {
+                Ok(buf.len())
+            }
+            Err(e) => Err(e),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = std::io::stdout().flush();
+        Ok(())
+    }
+}
+
+struct SafeStderr;
+
+impl Write for SafeStderr {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match std::io::stderr().write(buf) {
+            Ok(n) => Ok(n),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::BrokenPipe || e.raw_os_error() == Some(232) =>
+            {
+                Ok(buf.len())
+            }
+            Err(e) => Err(e),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = std::io::stderr().flush();
+        Ok(())
+    }
+}
+
 pub fn setup_logging(sender: mpsc::SyncSender<String>) {
     if std::env::var("WEYLUS_LOG_JSON").is_ok() {
         let logger = tracing_subscriber::fmt()
             .json()
             .with_max_level(get_log_level())
-            .with_writer(std::io::stdout)
+            .with_writer(|| SafeStdout)
             .finish()
             .with(
                 tracing_subscriber::fmt::Layer::default()
@@ -73,7 +113,7 @@ pub fn setup_logging(sender: mpsc::SyncSender<String>) {
     } else {
         let logger = tracing_subscriber::fmt()
             .with_max_level(get_log_level())
-            .with_writer(std::io::stderr)
+            .with_writer(|| SafeStderr)
             .finish()
             .with(
                 tracing_subscriber::fmt::Layer::default()

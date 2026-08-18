@@ -1,0 +1,115 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ── Luminous Glass tokens — mirror of www/static/style.css (DESIGN.md) ──────
+   Single source of truth for both color modes. Tailwind (tailwind.config.js)
+   references these vars; keep values in lockstep with the web client. */
+:root {
+  --accent: #2f6bff;
+  --accent-hover: #4f83ff;
+  --accent-active: #2357db;
+  --accent-dim: rgba(47, 107, 255, 0.15);
+
+  --glass: rgba(255, 255, 255, 0.72);
+  --glass-strong: rgba(255, 255, 255, 0.86);
+  --well: rgba(118, 130, 156, 0.10);
+  --well-hover: rgba(118, 130, 156, 0.16);
+  --hairline: rgba(12, 18, 40, 0.08);
+
+  --fg: #0b0d14;
+  --fg-secondary: #596174;
+  --fg-muted: #8b93a4;
+
+  --ok: #17b368;
+  --warn: #ef9d16;
+  --err: #f0433c;
+
+  /* soft accent-tinted scrim behind the glass sheet */
+  --scrim: radial-gradient(120% 90% at 50% 0%, rgba(47, 107, 255, 0.14), transparent 60%),
+    linear-gradient(160deg, #eef1f7, #dfe4ee);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --accent-hover: #4f83ff;
+    --glass: rgba(28, 30, 40, 0.72);
+    --glass-strong: rgba(34, 37, 49, 0.82);
+    --well: rgba(255, 255, 255, 0.07);
+    --well-hover: rgba(255, 255, 255, 0.12);
+    --hairline: rgba(255, 255, 255, 0.10);
+
+    --fg: #f5f7fb;
+    --fg-secondary: rgba(236, 239, 247, 0.64);
+    --fg-muted: rgba(236, 239, 247, 0.44);
+
+    --ok: #2fd27f;
+    --warn: #ffb23d;
+    --err: #ff5b52;
+
+    --scrim: radial-gradient(120% 90% at 50% 0%, rgba(47, 107, 255, 0.18), transparent 60%),
+      linear-gradient(160deg, #0e1017, #05060a);
+  }
+}
+
+/* Geist, self-hosted (offline). ponytail: fonts are copied from
+   www/static/fonts by the bundler — see INTEGRATION.md. Falls back to
+   system-ui until then. */
+@font-face { font-family: "Geist"; src: url("/fonts/Geist-Regular.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "Geist"; src: url("/fonts/Geist-Medium.woff2") format("woff2"); font-weight: 500; font-display: swap; }
+@font-face { font-family: "Geist"; src: url("/fonts/Geist-SemiBold.woff2") format("woff2"); font-weight: 600; font-display: swap; }
+@font-face { font-family: "Geist Mono"; src: url("/fonts/GeistMono-Regular.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+
+html, body, #root { height: 100%; margin: 0; overflow: hidden; }
+
+/* The sheet is a fixed-width Control Center card, not a stretch-to-fill layout:
+   center it so maximizing/fullscreen keeps a ~460px dashboard instead of
+   ballooning rows edge-to-edge, and cap it to the padded viewport height so a
+   short window scrolls inside the sheet rather than clipping. */
+#root {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+  box-sizing: border-box;
+}
+
+body {
+  /* Transparent window: the OS composites the glass over the desktop. The
+     scrim gives the sheet something to frost against when there is no live
+     video behind it (unlike the tablet client, which frosts over the stream). */
+  background: var(--scrim);
+  color: var(--fg);
+  font-family: "Geist", system-ui, -apple-system, "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Tabular numerals on gauges (fps, values) per DESIGN.md. */
+.tnum { font-variant-numeric: tabular-nums; }
+
+/* Scrollbars: thin, trackless, translucent thumb that picks up the fg tint —
+   an unobtrusive glass-material scroll edge, not the default chunky OS bar.
+   WebView2 is Chromium, so ::-webkit-* applies; Firefox falls back to the
+   scrollbar-* props. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--fg-muted) transparent;
+}
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background-color: var(--fg-muted);
+  border-radius: 999px;
+  /* padding around the thumb via a transparent border, so it reads as a thin
+     pill floating in the gutter rather than filling it. */
+  border: 3px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:hover { background-color: var(--fg-secondary); }
+::-webkit-scrollbar-corner { background: transparent; }
+
+/* iOS spring for the one authored moment — the sheet springs in. */
+@keyframes sheet-in {
+  from { opacity: 0; transform: translateY(14px) scale(0.985); }
+  to { opacity: 1; transform: none; }
+}

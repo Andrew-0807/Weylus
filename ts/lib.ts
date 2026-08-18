@@ -20,6 +20,24 @@ let last_fps_calc: number = performance.now();
 
 let check_video: HTMLInputElement;
 
+// True when the requested frame rate should auto-track the panel refresh (no saved/pinned value).
+let fps_is_auto = false;
+
+// Measure the display refresh by timing rAF callbacks. WebViews throttle rAF to the panel's
+// refresh, so this ≈ the device's Hz (the native shell drives the panel to its max mode).
+function detect_refresh_hz(cb: (hz: number) => void) {
+    let frames = 0;
+    let start = 0;
+    const sample = (t: number) => {
+        if (start === 0) start = t;
+        frames++;
+        if (frames < 12) { requestAnimationFrame(sample); return; }
+        let hz = Math.round(1000 * (frames - 1) / (t - start));
+        cb(hz > 0 ? hz : 60);
+    };
+    requestAnimationFrame(sample);
+}
+
 function run(level: string) {
     window.onload = () => {
         log_pre = document.getElementById("log") as HTMLPreElement;
@@ -116,9 +134,9 @@ class Settings {
     scale_video_input: HTMLInputElement;
     scale_video_output: HTMLOutputElement;
     range_min_pressure: HTMLInputElement;
-    check_aggressive_seek: HTMLInputElement;
     client_name_input: HTMLInputElement;
-    visible: boolean;
+    debug_position_select: HTMLSelectElement;
+    check_aggressive_seek: HTMLInputElement;
     custom_input_areas: CustomInputAreas;
     settings: HTMLElement;
 
@@ -128,12 +146,13 @@ class Settings {
         this.capturable_select = document.getElementById("window") as HTMLSelectElement;
         this.frame_rate_input = document.getElementById("frame_rate") as HTMLInputElement;
         this.frame_rate_input.min = frame_rate_scale_inv(0).toString();
-        this.frame_rate_input.max = frame_rate_scale_inv(120).toString();
+        this.frame_rate_input.max = frame_rate_scale_inv(144).toString();
         this.frame_rate_output = this.frame_rate_input.nextElementSibling as HTMLOutputElement;
         this.scale_video_input = document.getElementById("scale_video") as HTMLInputElement;
         this.scale_video_output = this.scale_video_input.nextElementSibling as HTMLOutputElement;
         this.range_min_pressure = document.getElementById("min_pressure") as HTMLInputElement;
         this.client_name_input = document.getElementById("client_name") as HTMLInputElement;
+        this.debug_position_select = document.getElementById("debug_position") as HTMLSelectElement;
         this.frame_rate_input.oninput = () => {
             this.frame_rate_output.value = Math.round(frame_rate_scale(this.frame_rate_input.valueAsNumber)).toString();
         }
@@ -141,7 +160,6 @@ class Settings {
             let [w, h] = calc_max_video_resolution(this.scale_video_input.valueAsNumber)
             this.scale_video_output.value = w + "x" + h
         }
-        this.visible = true;
 
         // Settings UI
         this.settings = document.getElementById("settings");
@@ -155,20 +173,71 @@ class Settings {
 
         this.load_settings();
 
+        // ?fps=N (BUILD-SPEC perf harness): pin the requested frame rate, overriding the
+        // saved/default slider so measure→tune runs are deterministic. Reuses the URL-param
+        // pattern (?role/?link/?perf). ponytail: test/tuning knob, not a persisted setting.
+        let params = new URLSearchParams(window.location.search);
+        let fps_param = params.get("fps");
+        if (fps_param) {
+            let fps = Number(fps_param);
+            if (fps > 0) {
+                this.frame_rate_input.value = frame_rate_scale_inv(fps).toString();
+                this.frame_rate_output.value = Math.round(fps).toString();
+            }
+        }
+
+        // PC-managed session: the desktop passes the Profile's absolute video (?w/?h) and input
+        // (?input). Apply them over the client's own controls and hide the redundant ones.
+        let mw = Number(params.get("w"));
+        let mh = Number(params.get("h"));
+        if (mw > 0 && mh > 0) {
+            pc_managed = true;
+            forced_w = mw;
+            forced_h = mh;
+            this.scale_video_output.value = forced_w + "x" + forced_h;
+            // The PC owns quality — hold steady, adaptive off (same as the USB link, D5).
+            usb_link = true;
+            // Map the Profile's input axis onto the three pointer checkboxes.
+            let inp = params.get("input");
+            let mouse = this.checks.get("enable_mouse");
+            let stylus = this.checks.get("enable_stylus");
+            let touch = this.checks.get("enable_touch");
+            if (inp === "none") { mouse.checked = stylus.checked = touch.checked = false; }
+            else if (inp === "pointer") { mouse.checked = touch.checked = true; stylus.checked = false; }
+            else if (inp === "stylus") { mouse.checked = touch.checked = stylus.checked = true; }
+            // Hide every control the PC now owns (source, resolution, fps, input, adaptive).
+            this.settings.querySelectorAll(".server-owned").forEach((el) => el.classList.add("hide"));
+        }
+
+        // Auto frame rate: track the panel's measured refresh (capped) unless the user pinned a
+        // value (saved slider or ?fps=). Adaptive Quality then trades resolution, not FPS, to hold it.
+        if (fps_is_auto && !fps_param) {
+            detect_refresh_hz((hz) => {
+                let target = Math.min(hz, 120);
+                this.frame_rate_input.value = frame_rate_scale_inv(target).toString();
+                this.frame_rate_output.value = Math.round(target).toString();
+                this.send_server_config();
+            });
+        }
+
         // event handling
 
         // client only
         handle.onclick = () => { this.toggle() };
+        handle.onkeydown = (e: KeyboardEvent) => {
+            if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                this.toggle();
+            }
+        };
         this.checks.get("lefty").onchange = (e) => {
-            if ((e.target as HTMLInputElement).checked)
-                this.settings.classList.add("lefty");
-            else
-                this.settings.classList.remove("lefty");
+            let is_lefty = (e.target as HTMLInputElement).checked;
+            this.apply_lefty(is_lefty);
             this.save_settings();
-        }
+        };
 
         document.getElementById("vanish").onclick = () => {
-            this.settings.classList.add("vanish");
+            this.hide();
         }
 
         this.checks.get("stretch").onchange = () => {
@@ -178,13 +247,35 @@ class Settings {
 
         this.checks.get("enable_debug_overlay").onchange = (e) => {
             let enabled = (e.target as HTMLInputElement).checked;
-            if (enabled) {
-                debug_overlay.classList.remove("hide");
-            } else {
-                debug_overlay.classList.add("hide");
-            }
+            set_debug_overlay_enabled(enabled);
             this.save_settings();
         };
+
+        if (this.debug_position_select) {
+            this.debug_position_select.onchange = () => {
+                let pos = this.debug_position_select.value;
+                apply_debug_overlay_position(pos);
+                this.save_settings();
+            };
+        }
+
+        const sub_debug_keys = [
+            "debug_show_fps",
+            "debug_show_latency",
+            "debug_show_video",
+            "debug_show_host",
+            "debug_show_pointer",
+            "debug_show_raw_events"
+        ];
+        for (const k of sub_debug_keys) {
+            const chk = this.checks.get(k);
+            if (chk) {
+                chk.onchange = () => {
+                    this.save_settings();
+                    update_debug_overlay();
+                };
+            }
+        }
 
         this.check_aggressive_seek = this.checks.get("aggressive_seeking");
         this.check_aggressive_seek.onchange = () => {
@@ -205,7 +296,9 @@ class Settings {
 
         let upd_pointer = () => {
             this.save_settings();
-            new PointerHandler(this.webSocket);
+            // Never (re)attach input listeners for a passive display.
+            if (!is_passive_display())
+                new PointerHandler(this.webSocket);
         }
         this.checks.get("enable_mouse").onchange = upd_pointer;
         this.checks.get("enable_stylus").onchange = upd_pointer;
@@ -220,38 +313,87 @@ class Settings {
             this.save_settings();
         };
 
+        this.checks.get("adaptive_quality").onchange = (e) => {
+            this.save_settings();
+            // Turning adaptivity off should immediately restore the user's chosen quality.
+            if (!(e.target as HTMLInputElement).checked)
+                adaptive_factor = 1.0;
+            adaptive_good_streak = 0;
+            this.send_server_config();
+            update_link_quality();
+        };
+
         this.frame_rate_input.onchange = () => this.save_settings();
         this.range_min_pressure.onchange = () => this.save_settings();
 
         // server
         let upd_server_config = () => { this.save_settings(); this.send_server_config() };
-        this.checks.get("uinput_support").onchange = upd_server_config;
         this.checks.get("capture_cursor").onchange = upd_server_config;
+        this.checks.get("force_169").onchange = upd_server_config;
+        let restore_chk = this.checks.get("restore_cursor");
+        if (restore_chk)
+            restore_chk.onchange = upd_server_config;
         this.scale_video_input.onchange = upd_server_config;
         this.client_name_input.onchange = upd_server_config;
         this.frame_rate_input.onchange = upd_server_config;
 
-        document.getElementById("refresh").onclick = () => this.webSocket.send('"GetCapturableList"');
         document.getElementById("custom_input_areas").onclick = () => {
             this.webSocket.send('"ChooseCustomInputAreas"');
         };
         this.capturable_select.onchange = () => this.send_server_config();
     }
 
+    adaptive_enabled(): boolean {
+        // Adaptive quality is pinned OFF on the USB link (BUILD-SPEC D5): the link
+        // is fat and reliable, so hold steady high quality instead of dipping.
+        if (usb_link)
+            return false;
+        let c = this.checks.get("adaptive_quality");
+        return c ? c.checked : false;
+    }
+
     send_server_config() {
         let config = new Object(null);
         config["capturable_id"] = Number(this.capturable_select.value);
-        for (const key of [
-            "uinput_support",
-            "capture_cursor"])
-            config[key] = this.checks.get(key).checked;
+        config["capture_cursor"] = this.checks.get("capture_cursor").checked;
+        let restore_chk = this.checks.get("restore_cursor");
+        config["restore_cursor"] = restore_chk ? restore_chk.checked : true;
         let [w, h] = calc_max_video_resolution(this.scale_video_input.valueAsNumber);
+        // Force 16:9: narrow the wider-than-16:9 dimension so the desktop stays a standard aspect
+        // (e.g. native 3200×1440 → 2560×1440) instead of the tablet's ultrawide panel ratio.
+        if (this.checks.get("force_169")?.checked) {
+            if (w * 9 > h * 16) w = Math.round(h * 16 / 9);
+            else h = Math.round(w * 9 / 16);
+        }
+        // PC-managed: the desktop Profile's absolute resolution wins over the local scale slider.
+        if (pc_managed) { w = forced_w; h = forced_h; }
+        // Native mode for the virtual display (P2): the requested resolution BEFORE adaptive
+        // shrink, so the Windows monitor stays at native even while "budget" mode trims the encode.
+        let native_w = w, native_h = h;
+        // Adaptive quality: shrink the requested resolution when the link can't keep up.
+        // adaptive_factor is driven by evaluate_adaptive() from measured buffer lag / fps.
+        if (this.adaptive_enabled() && adaptive_factor < 1) {
+            w = Math.max(2, Math.round(w * adaptive_factor));
+            h = Math.max(2, Math.round(h * adaptive_factor));
+        }
+        w = w - (w % 2);
+        h = h - (h % 2);
+        native_w = native_w - (native_w % 2);
+        native_h = native_h - (native_h % 2);
         config["max_width"] = w;
         config["max_height"] = h;
+        config["native_width"] = native_w;
+        config["native_height"] = native_h;
+        config["native_refresh"] = Math.max(1, Math.round(frame_rate_scale(this.frame_rate_input.valueAsNumber)));
         config["frame_rate"] = frame_rate_scale(this.frame_rate_input.valueAsNumber);
         if (this.client_name_input.value)
             config["client_name"] = this.client_name_input.value;
-        this.webSocket.send(JSON.stringify({ "Config": config }));
+        if (usb_link)
+            config["usb_link"] = true;
+        // Keep the displayed resolution truthful about what is actually being requested.
+        this.scale_video_output.value = w + "x" + h;
+        if (this.webSocket && this.webSocket.readyState === WebSocket.OPEN)
+            this.webSocket.send(JSON.stringify({ "Config": config }));
     }
 
     save_settings() {
@@ -263,16 +405,24 @@ class Settings {
         settings["min_pressure"] = this.range_min_pressure.value;
         settings["custom_input_areas"] = this.custom_input_areas;
         settings["client_name"] = this.client_name_input.value;
+        if (this.debug_position_select)
+            settings["debug_position"] = this.debug_position_select.value;
         localStorage.setItem("settings", JSON.stringify(settings));
     }
 
     load_settings() {
         let settings_string = localStorage.getItem("settings");
+        let default_fps = (usb_link || session_role === "display") ? 90 : 60;
         if (settings_string === null) {
-            this.frame_rate_input.value = frame_rate_scale_inv(30).toString();
-            this.frame_rate_output.value = (30).toString();
+            fps_is_auto = true;
+            this.frame_rate_input.value = frame_rate_scale_inv(default_fps).toString();
+            this.frame_rate_output.value = (default_fps).toString();
             let [w, h] = calc_max_video_resolution(this.scale_video_input.valueAsNumber)
             this.scale_video_output.value = w + "x" + h;
+            if (this.debug_position_select)
+                this.debug_position_select.value = "top-right";
+            apply_debug_overlay_position("top-right");
+            set_debug_overlay_enabled(false);
             return;
         }
         try {
@@ -282,10 +432,11 @@ class Settings {
                     elem.checked = settings[key];
             }
             let upd_limit = settings["frame_rate"];
+            fps_is_auto = !upd_limit;
             if (upd_limit)
                 this.frame_rate_input.value = frame_rate_scale_inv(upd_limit).toString();
             else
-                this.frame_rate_input.value = frame_rate_scale_inv(30).toString();
+                this.frame_rate_input.value = frame_rate_scale_inv(default_fps).toString();
             this.frame_rate_output.value = Math.round(frame_rate_scale(this.frame_rate_input.valueAsNumber)).toString();
 
             let scale_video = settings["scale_video"];
@@ -300,9 +451,7 @@ class Settings {
 
             this.custom_input_areas = settings["custom_input_areas"];
 
-            if (this.checks.get("lefty").checked) {
-                this.settings.classList.add("lefty");
-            }
+            this.apply_lefty(this.checks.get("lefty").checked);
 
             if (!this.checks.get("enable_video").checked || this.checks.get("energysaving").checked) {
                 this.checks.get("enable_video").checked = false;
@@ -316,10 +465,26 @@ class Settings {
                 this.toggle_energysaving(true);
             }
 
-            if (this.checks.get("enable_debug_overlay").checked) {
-                debug_overlay.classList.remove("hide");
-            }
+            let debug_pos = settings["debug_position"] || "top-right";
+            if (this.debug_position_select)
+                this.debug_position_select.value = debug_pos;
+            apply_debug_overlay_position(debug_pos);
 
+            if (settings["debug_show_fps"] === undefined && this.checks.get("debug_show_fps"))
+                this.checks.get("debug_show_fps").checked = true;
+            if (settings["debug_show_latency"] === undefined && this.checks.get("debug_show_latency"))
+                this.checks.get("debug_show_latency").checked = true;
+            if (settings["debug_show_video"] === undefined && this.checks.get("debug_show_video"))
+                this.checks.get("debug_show_video").checked = true;
+            if (settings["debug_show_host"] === undefined && this.checks.get("debug_show_host"))
+                this.checks.get("debug_show_host").checked = true;
+            if (settings["debug_show_pointer"] === undefined && this.checks.get("debug_show_pointer"))
+                this.checks.get("debug_show_pointer").checked = true;
+            if (settings["debug_show_raw_events"] === undefined && this.checks.get("debug_show_raw_events"))
+                this.checks.get("debug_show_raw_events").checked = false;
+
+            let dbg_enabled = this.checks.get("enable_debug_overlay") ? this.checks.get("enable_debug_overlay").checked : false;
+            set_debug_overlay_enabled(dbg_enabled);
 
             if (document.getElementById("custom_input_areas").classList.contains("hide")) {
                 this.checks.get("enable_custom_input_areas").checked = false;
@@ -350,9 +515,38 @@ class Settings {
         return ptrs;
     }
 
+    get visible(): boolean {
+        return !this.settings.classList.contains("hide") && !this.settings.classList.contains("vanish");
+    }
+
+    show() {
+        this.settings.classList.remove("hide", "vanish");
+    }
+
+    hide() {
+        this.settings.classList.add("hide");
+    }
+
+    apply_lefty(is_lefty: boolean) {
+        if (is_lefty) {
+            this.settings.classList.add("lefty");
+            document.body.classList.add("lefty");
+            let handle = document.getElementById("handle");
+            if (handle) handle.classList.add("lefty");
+        } else {
+            this.settings.classList.remove("lefty");
+            document.body.classList.remove("lefty");
+            let handle = document.getElementById("handle");
+            if (handle) handle.classList.remove("lefty");
+        }
+    }
+
     toggle() {
-        this.settings.classList.toggle("hide");
-        this.visible = !this.visible;
+        if (this.visible) {
+            this.hide();
+        } else {
+            this.show();
+        }
     }
 
     onCapturableList(window_names: string[]) {
@@ -369,11 +563,32 @@ class Settings {
             if (name === current_selection)
                 new_index = i;
         });
-        if (new_index !== undefined)
+        if (new_index !== undefined) {
             this.capturable_select.value = String(new_index);
-        else if (current_selection)
+        } else if (!current_selection) {
+            // First time connecting / no prior selection:
+            // If there is a virtual display in the list, auto-select it!
+            let virt_idx = window_names.findIndex(n => n.toLowerCase().includes("virtual"));
+            if (virt_idx >= 0) {
+                this.capturable_select.value = String(virt_idx);
+                this.send_server_config();
+            } else if (window_names.length > 0) {
+                this.capturable_select.value = "0";
+            }
+        } else {
             // Can't find the window, so don't select anything
             this.capturable_select.value = "";
+        }
+
+        // ?capturable=… forces a specific monitor (e.g. the virtual second display). Applied
+        // after (re)populating so it wins over the remembered selection and survives refreshes.
+        if (forced_capturable) {
+            let idx = match_capturable(forced_capturable, window_names);
+            if (idx !== null) {
+                this.capturable_select.value = String(idx);
+                this.send_server_config();
+            }
+        }
     }
 
     toggle_energysaving(energysaving: boolean) {
@@ -390,7 +605,8 @@ class Settings {
             this.checks.get("enable_video").dispatchEvent(new Event("change"));
         } else
             this.checks.get("enable_video").disabled = false;
-        if (settings)
+        // A passive display never captures input, so never (re)attach the handler.
+        if (settings && !is_passive_display())
             new PointerHandler(this.webSocket);
     }
 
@@ -402,6 +618,387 @@ class Settings {
 let settings: Settings;
 let debug_overlay: HTMLElement;
 let last_pointer_data: Object;
+let debug_overlay_timer: number | null = null;
+let last_pointer_event: {
+    type: string;
+    pointerType: string;
+    clientX: number;
+    clientY: number;
+    pressure: number;
+    tiltX: number;
+    tiltY: number;
+    buttons: number;
+    time: number;
+} | null = null;
+let last_perf_metrics: {
+    presented_fps: number;
+    p99_frame_ms: number;
+    dropped_ratio: number;
+    mse_buffer_s: number;
+} | null = null;
+
+function apply_debug_overlay_position(pos: string) {
+    if (!debug_overlay) return;
+    const positions = ["top-right", "top-left", "bottom-right", "bottom-left", "center"];
+    positions.forEach(p => debug_overlay.classList.remove(`debug-pos-${p}`));
+    debug_overlay.classList.add(`debug-pos-${pos}`);
+}
+
+function update_debug_overlay() {
+    if (!debug_overlay || !settings || !settings.checks.get("enable_debug_overlay")?.checked) {
+        return;
+    }
+
+    const show_fps = settings.checks.get("debug_show_fps")?.checked ?? true;
+    const show_lat = settings.checks.get("debug_show_latency")?.checked ?? true;
+    const show_vid = settings.checks.get("debug_show_video")?.checked ?? true;
+    const show_host = settings.checks.get("debug_show_host")?.checked ?? true;
+    const show_ptr = settings.checks.get("debug_show_pointer")?.checked ?? true;
+    const show_raw = settings.checks.get("debug_show_raw_events")?.checked ?? false;
+
+    const fps_row = document.getElementById("debug_hud_fps_row");
+    const lat_row = document.getElementById("debug_hud_lat_row");
+    const vid_row = document.getElementById("debug_hud_vid_row");
+    const host_row = document.getElementById("debug_hud_host_row");
+    const ptr_row = document.getElementById("debug_hud_ptr_row");
+    const raw_box = document.getElementById("debug_hud_raw_box");
+
+    if (fps_row) fps_row.classList.toggle("hide", !show_fps);
+    if (lat_row) lat_row.classList.toggle("hide", !show_lat);
+    if (vid_row) vid_row.classList.toggle("hide", !show_vid);
+    if (host_row) host_row.classList.toggle("hide", !show_host || !perf_last_host);
+    if (ptr_row) ptr_row.classList.toggle("hide", !show_ptr);
+    if (raw_box) raw_box.classList.toggle("hide", !show_raw);
+
+    // 1. FPS
+    if (show_fps) {
+        const fps_val = document.getElementById("debug_hud_fps_val");
+        if (fps_val) {
+            let recv = fps_out && fps_out.value ? fps_out.value : "0";
+            let extra = "";
+            if (last_perf_metrics && last_perf_metrics.presented_fps > 0) {
+                extra = ` (${last_perf_metrics.presented_fps} pres)`;
+            }
+            fps_val.textContent = `${recv} fps${extra}`;
+        }
+    }
+
+    // 2. Latency & Link
+    if (show_lat) {
+        const lat_val = document.getElementById("debug_hud_lat_val");
+        if (lat_val) {
+            let state = "offline";
+            let state_text = "OFFLINE";
+            let rtt_text = "—";
+            if (is_connected) {
+                if (rtt_ms === null) {
+                    state = "fair";
+                    state_text = "MEASURING";
+                } else {
+                    rtt_text = `${Math.round(rtt_ms)} ms`;
+                    if (rtt_ms < 60) { state = "good"; state_text = "GOOD"; }
+                    else if (rtt_ms < 150) { state = "fair"; state_text = "FAIR"; }
+                    else { state = "poor"; state_text = "POOR"; }
+                }
+            }
+            let link_tag = usb_link ? "USB" : "NET";
+            lat_val.innerHTML = `${rtt_text} <span class="debug-hud__badge debug-hud__badge--${state}">${state_text}</span> <span style="color:var(--fg-muted);font-size:9px;font-weight:700">${link_tag}</span>`;
+        }
+    }
+
+    // 3. Video / Stream
+    if (show_vid) {
+        const vid_val = document.getElementById("debug_hud_vid_val");
+        if (vid_val) {
+            let res = (video_el && video_el.videoWidth) ? `${video_el.videoWidth}×${video_el.videoHeight}` : (settings.scale_video_output?.value || "—");
+            let buf_s = 0;
+            if (video_el && video_el.buffered && video_el.buffered.length) {
+                buf_s = video_el.buffered.end(video_el.buffered.length - 1) - video_el.currentTime;
+                if (!isFinite(buf_s) || buf_s < 0) buf_s = 0;
+            }
+            let text = `${res} · ${buf_s.toFixed(2)}s buf`;
+            if (adaptive_factor < 0.999) {
+                text += ` · ${Math.round(adaptive_factor * 100)}%`;
+            }
+            vid_val.textContent = text;
+        }
+    }
+
+    // 4. Host & Encode
+    if (show_host && perf_last_host) {
+        const host_val = document.getElementById("debug_hud_host_val");
+        if (host_val) {
+            host_val.textContent = perf_last_host.replace(/^HOST\s+/, '');
+        }
+    }
+
+    // 4. Pointer / Input
+    if (show_ptr) {
+        const ptr_val = document.getElementById("debug_hud_ptr_val");
+        if (ptr_val) {
+            if (last_pointer_event) {
+                let age = Date.now() - last_pointer_event.time;
+                if (age > 3000) {
+                    ptr_val.innerHTML = `<span style="color:var(--fg-muted)">Idle (${last_pointer_event.pointerType})</span>`;
+                } else {
+                    let type = last_pointer_event.pointerType.toUpperCase();
+                    let coords = `${last_pointer_event.clientX},${last_pointer_event.clientY}`;
+                    let extra = "";
+                    if (last_pointer_event.pointerType === "pen" || last_pointer_event.pressure > 0) {
+                        extra += ` · P:${last_pointer_event.pressure.toFixed(2)}`;
+                    }
+                    if (last_pointer_event.tiltX !== 0 || last_pointer_event.tiltY !== 0) {
+                        extra += ` · ${last_pointer_event.tiltX}°,${last_pointer_event.tiltY}°`;
+                    }
+                    ptr_val.textContent = `${type} (${coords})${extra}`;
+                }
+            } else {
+                ptr_val.textContent = "Idle";
+            }
+        }
+    }
+}
+
+function set_debug_overlay_enabled(enabled: boolean) {
+    if (debug_overlay) {
+        debug_overlay.classList.toggle("hide", !enabled);
+    }
+    let debug_options = document.getElementById("debug_options");
+    if (debug_options) {
+        debug_options.classList.toggle("hide", !enabled);
+    }
+    if (enabled) {
+        update_debug_overlay();
+        if (debug_overlay_timer === null) {
+            debug_overlay_timer = window.setInterval(update_debug_overlay, 250);
+        }
+        if (video_el && typeof (video_el as any).requestVideoFrameCallback === "function" && perf_last_vframe_ts === null) {
+            (video_el as any).requestVideoFrameCallback(perf_on_vframe);
+        }
+    } else {
+        if (debug_overlay_timer !== null) {
+            clearInterval(debug_overlay_timer);
+            debug_overlay_timer = null;
+        }
+    }
+}
+
+// ── Session role (BUILD-SPEC D7) ───────────────────────────────────────────────
+// The PC hands the client its role via the URL (?role=display | ?role=drawing).
+// "display" is a passive video surface: it hides all input/drawing chrome and
+// attaches no input listeners. Anything else (incl. missing/unknown) → "drawing",
+// the full existing behavior, so nothing regresses.
+type SessionRole = "display" | "drawing";
+let session_role: SessionRole = "drawing";
+
+// ?capturable=<index|name-substring> (BUILD-SPEC D7): lets the PC point a display client at a
+// specific monitor — e.g. the Weylus virtual display — without touching the settings dropdown.
+// Resolved against the capturable list every time it arrives: a bare number is used as the index,
+// otherwise the first capturable whose name contains the substring (case-insensitive) is picked.
+// Read once in init(). Null → honor the dropdown as before (nothing regresses).
+let forced_capturable: string | null = null;
+
+function is_passive_display(): boolean {
+    return session_role === "display";
+}
+
+// Resolve a ?capturable= selector against the current capturable names. A bare integer is used
+// as the index directly; anything else matches the first name containing it (case-insensitive),
+// e.g. "DISPLAY49" → "Desktop \\.\DISPLAY49 (captrs)". Returns null when nothing matches.
+function match_capturable(sel: string, names: string[]): number | null {
+    if (/^\d+$/.test(sel)) {
+        let i = Number(sel);
+        return i >= 0 && i < names.length ? i : null;
+    }
+    let low = sel.toLowerCase();
+    for (let i = 0; i < names.length; i++) {
+        if (names[i].toLowerCase().includes(low))
+            return i;
+    }
+    return null;
+}
+
+// ── Perf instrumentation (BUILD-SPEC "Instrumentation module" / D12) ────────────
+// Client half of the two-sided instrumentation. Entirely gated behind ?perf=1: when
+// the param is absent, `perf_enabled` stays false and none of this runs — no HUD, no
+// requestVideoFrameCallback loop, no ClientMetrics sent — so the latency-critical path
+// is untouched. Correlates with the Rust host (feature = "instrumentation") by
+// wall-clock windows via the ClientMetrics/HostMetrics wire messages.
+let perf_enabled = false;
+let perf_hud: HTMLElement | null = null;
+let perf_frame_times: number[] = [];   // frame intervals (ms) this window, for p99
+let perf_last_vframe_ts: number | null = null;
+let perf_presented_prev = 0;           // totalVideoFrames at last flush
+let perf_dropped_prev = 0;             // droppedVideoFrames at last flush
+let perf_last_host = "";               // last host summary line for the HUD
+
+function percentile(sorted: number[], p: number): number {
+    if (sorted.length === 0) return 0;
+    let rank = Math.ceil((p / 100) * sorted.length);
+    return sorted[Math.min(sorted.length - 1, Math.max(0, rank - 1))];
+}
+
+function perf_on_vframe(now: number, _meta: any) {
+    if (perf_last_vframe_ts !== null)
+        perf_frame_times.push(now - perf_last_vframe_ts);
+    perf_last_vframe_ts = now;
+    // Re-arm; requestVideoFrameCallback fires once per presented frame.
+    if (video_el && typeof (video_el as any).requestVideoFrameCallback === "function")
+        (video_el as any).requestVideoFrameCallback(perf_on_vframe);
+}
+
+// Called once/sec. Computes the client-side schema, sends it to the host, updates the HUD.
+function perf_flush() {
+    let times = perf_frame_times;
+    perf_frame_times = [];
+    let presented_fps = times.length;  // frames presented in the ~1s window
+    times.sort((a, b) => a - b);
+    let p99 = percentile(times, 99);
+
+    let dropped_ratio = 0;
+    let q = (video_el as any).getVideoPlaybackQuality
+        ? (video_el as any).getVideoPlaybackQuality() : null;
+    if (q) {
+        let d_presented = q.totalVideoFrames - perf_presented_prev;
+        let d_dropped = q.droppedVideoFrames - perf_dropped_prev;
+        perf_presented_prev = q.totalVideoFrames;
+        perf_dropped_prev = q.droppedVideoFrames;
+        if (d_presented > 0) dropped_ratio = d_dropped / d_presented;
+    }
+
+    let mse_buffer_s = 0;
+    if (video_el && video_el.buffered && video_el.buffered.length)
+        mse_buffer_s = video_el.buffered.end(video_el.buffered.length - 1) - video_el.currentTime;
+
+    last_perf_metrics = {
+        presented_fps: presented_fps,
+        p99_frame_ms: p99,
+        dropped_ratio: dropped_ratio,
+        mse_buffer_s: isFinite(mse_buffer_s) ? mse_buffer_s : 0,
+    };
+
+    if (perf_enabled) {
+        let report = {
+            client_ts_ms: Date.now(),
+            presented_fps: presented_fps,
+            p99_frame_ms: p99,
+            dropped_ratio: dropped_ratio,
+            e2e_latency_ms: rtt_ms === null ? 0 : rtt_ms,
+            mse_buffer_s: isFinite(mse_buffer_s) ? mse_buffer_s : 0,
+        };
+        if (webSocket && webSocket.readyState === WebSocket.OPEN)
+            webSocket.send(JSON.stringify({ "ClientMetrics": report }));
+
+        if (perf_hud) {
+            perf_hud.textContent =
+                "CLIENT  fps " + presented_fps
+                + "  p99 " + p99.toFixed(1) + "ms"
+                + "  drop " + (dropped_ratio * 100).toFixed(2) + "%"
+                + "  buf " + mse_buffer_s.toFixed(2) + "s"
+                + "  rtt " + (rtt_ms === null ? "—" : Math.round(rtt_ms) + "ms")
+                + (perf_last_host ? "\n" + perf_last_host : "");
+        }
+    }
+    update_debug_overlay();
+    setTimeout(perf_flush, 1000);
+}
+
+function perf_on_host_metrics(h: any) {
+    perf_last_host =
+        "HOST    fps " + h.capture_fps.toFixed(1)
+        + "  enc p50/p99 " + h.encode_ms_p50.toFixed(1) + "/" + h.encode_ms_p99.toFixed(1) + "ms"
+        + "  q " + h.queue_depth
+        + "  " + (h.bytes_per_frame / 1024).toFixed(1) + "KB/f";
+    update_debug_overlay();
+}
+
+function perf_init() {
+    perf_enabled = new URLSearchParams(window.location.search).get("perf") === "1";
+    if (perf_enabled) {
+        perf_hud = document.createElement("pre");
+        perf_hud.id = "perf_hud";
+        perf_hud.style.cssText =
+            "position:fixed;top:8px;left:8px;z-index:9999;margin:0;padding:6px 8px;"
+            + "font:11px/1.4 ui-monospace,monospace;color:#0f0;background:rgba(0,0,0,.6);"
+            + "border-radius:6px;white-space:pre;pointer-events:none;";
+        document.body.appendChild(perf_hud);
+    }
+    if (typeof (video_el as any).requestVideoFrameCallback === "function")
+        (video_el as any).requestVideoFrameCallback(perf_on_vframe);
+    setTimeout(perf_flush, 1000);
+}
+
+// ── Link type (BUILD-SPEC D5) ──────────────────────────────────────────────────
+// The PC hands the client the link type via the URL (?link=usb). On the fat,
+// reliable USB link we pin adaptive quality OFF so the picture holds a steady
+// high quality instead of dipping. Missing/anything-else → adaptive behaves as
+// the user's checkbox says (the Wi-Fi default), so nothing regresses.
+let usb_link = false;
+
+// ── PC-managed session (BUILD-SPEC D6/D7) ──────────────────────────────────────
+// When the desktop launches the shell it passes the device Profile's absolute
+// video (?w=&h=&fps=) and input (?input=). In that case the PC is the single
+// source of truth: the client applies these, pins quality steady (adaptive off),
+// and hides the now-redundant server-owned controls. No params (standalone LAN
+// browser) → everything stays editable, nothing regresses.
+let pc_managed = false;
+let forced_w = 0;
+let forced_h = 0;
+
+// ── Connection / reconnect state ───────────────────────────────────────────────
+let webSocket: WebSocket;
+let ws_url: string;
+let video_el: HTMLVideoElement;
+let reconnect_attempts = 0;
+let reconnect_timer: number | null = null;
+let user_closed = false;      // set on page unload so we don't fight the browser
+let is_connected = false;     // socket open (independent of the config handshake)
+let handlers_ready = false;   // pointer/keyboard handlers wired for the current socket
+
+// ── Link-quality / latency state ───────────────────────────────────────────────
+let rtt_ms: number | null = null;
+let ping_timer: number | null = null;
+
+// ── Adaptive quality state ─────────────────────────────────────────────────────
+let adaptive_factor = 1.0;    // multiplies the user's max resolution, in [0.25, 1.0]
+let adaptive_good_streak = 0; // consecutive healthy checks before stepping quality back up
+let max_buffer_lag = 0;       // worst video buffer lag (s) observed since the last check
+
+function get_video_render_rect(): DOMRect {
+    let video = document.getElementById("video") as HTMLVideoElement;
+    let vw = (video && video.videoWidth > 0) ? video.videoWidth : window.innerWidth;
+    let vh = (video && video.videoHeight > 0) ? video.videoHeight : window.innerHeight;
+    let screenW = window.innerWidth;
+    let screenH = window.innerHeight;
+
+    if (settings && settings.stretched_video()) {
+        return new DOMRect(0, 0, screenW, screenH);
+    }
+
+    let videoAspect = vw / vh;
+    let screenAspect = screenW / screenH;
+
+    let renderW = screenW;
+    let renderH = screenH;
+    let left = 0;
+    let top = 0;
+
+    if (screenAspect > videoAspect) {
+        // Screen is wider than video (pillarbox: black bars on left/right)
+        renderW = screenH * videoAspect;
+        renderH = screenH;
+        left = (screenW - renderW) / 2;
+        top = 0;
+    } else {
+        // Screen is taller than video (letterbox: black bars on top/bottom)
+        renderW = screenW;
+        renderH = screenW / videoAspect;
+        left = 0;
+        top = (screenH - renderH) / 2;
+    }
+
+    return new DOMRect(left, top, renderW, renderH);
+}
 
 class PEvent {
     event_type: string;
@@ -458,8 +1055,12 @@ class PEvent {
                 y_offset = custom_input_area.y;
             }
         }
-        this.x = (event.clientX - targetRect.left) / targetRect.width * x_scale + x_offset;
-        this.y = (event.clientY - targetRect.top) / targetRect.height * y_scale + y_offset;
+        let normX = (event.clientX - targetRect.left) / targetRect.width;
+        let normY = (event.clientY - targetRect.top) / targetRect.height;
+        normX = Math.max(0, Math.min(1, normX));
+        normY = Math.max(0, Math.min(1, normY));
+        this.x = normX * x_scale + x_offset;
+        this.y = normY * y_scale + y_offset;
         // this.movement_x = event.movementX ? event.movementX : 0;
         // this.movement_y = event.movementY ? event.movementY : 0;
         this.pressure = Math.max(event.pressure, settings.range_min_pressure.valueAsNumber);
@@ -743,67 +1344,89 @@ class PointerHandler {
     }
 
     onEvent(event: PointerEvent, event_type: string) {
-        if (settings.checks.get("enable_debug_overlay").checked) {
-            let props = [
-                "altKey",
-                "altitudeAngle",
-                "azimuthAngle",
-                "button",
-                "buttons",
-                "clientX",
-                "clientY",
-                "ctrlKey",
-                "height",
-                "isPrimary",
-                "metaKey",
-                "movementX",
-                "movementY",
-                "offsetX",
-                "offsetY",
-                "pageX",
-                "pageY",
-                "pointerId",
-                "pointerType",
-                "pressure",
-                "screenX",
-                "screenY",
-                "shiftKey",
-                "tangentialPressure",
-                "tiltX",
-                "tiltY",
-                "timeStamp",
-                "twist",
-                "type",
-                "width",
-                "x",
-                "y",
-            ];
-            if (!last_pointer_data) {
-                last_pointer_data = {};
-                for (let prop of props) {
-                    let span_id = `prop_${prop}_span`;
-                    let span = document.getElementById(span_id);
-                    span = document.createElement("span");
-                    span.id = span_id;
-                    debug_overlay.appendChild(span);
-                    debug_overlay.appendChild(document.createElement("br"));
-                }
-            }
-            for (let prop of props) {
-                let span_id = `prop_${prop}_span`;
-                let span = document.getElementById(span_id);
-                let v = event[prop];
-                span.textContent = `${prop}: ${v}`;
-                if (last_pointer_data[prop] == v) {
-                    span.classList.remove("updated");
-                } else {
-                    span.classList.add("updated");
-                    last_pointer_data[prop] = v;
+        last_pointer_event = {
+            type: event_type,
+            pointerType: event.pointerType || "mouse",
+            clientX: Math.round(event.clientX),
+            clientY: Math.round(event.clientY),
+            pressure: event.pressure || 0,
+            tiltX: event.tiltX || 0,
+            tiltY: event.tiltY || 0,
+            buttons: event.buttons || 0,
+            time: Date.now()
+        };
+
+        if (settings && settings.checks.get("enable_debug_overlay")?.checked) {
+            update_debug_overlay();
+
+            if (settings.checks.get("debug_show_raw_events")?.checked) {
+                let props = [
+                    "altKey",
+                    "altitudeAngle",
+                    "azimuthAngle",
+                    "button",
+                    "buttons",
+                    "clientX",
+                    "clientY",
+                    "ctrlKey",
+                    "height",
+                    "isPrimary",
+                    "metaKey",
+                    "movementX",
+                    "movementY",
+                    "offsetX",
+                    "offsetY",
+                    "pageX",
+                    "pageY",
+                    "pointerId",
+                    "pointerType",
+                    "pressure",
+                    "screenX",
+                    "screenY",
+                    "shiftKey",
+                    "tangentialPressure",
+                    "tiltX",
+                    "tiltY",
+                    "timeStamp",
+                    "twist",
+                    "type",
+                    "width",
+                    "x",
+                    "y",
+                ];
+                let raw_box = document.getElementById("debug_hud_raw_box");
+                if (raw_box) {
+                    if (!last_pointer_data) {
+                        last_pointer_data = {};
+                        raw_box.innerHTML = "";
+                        for (let prop of props) {
+                            let span_id = `prop_${prop}_span`;
+                            let span = document.createElement("span");
+                            span.id = span_id;
+                            raw_box.appendChild(span);
+                            raw_box.appendChild(document.createElement("br"));
+                        }
+                    }
+                    for (let prop of props) {
+                        let span_id = `prop_${prop}_span`;
+                        let span = document.getElementById(span_id);
+                        if (span) {
+                            let v = (event as any)[prop];
+                            span.textContent = `${prop}: ${v}`;
+                            if ((last_pointer_data as any)[prop] == v) {
+                                span.classList.remove("updated");
+                            } else {
+                                span.classList.add("updated");
+                                (last_pointer_data as any)[prop] = v;
+                            }
+                        }
+                    }
                 }
             }
         }
-        if (this.pointerTypes.includes(event.pointerType)) {
-            let rect = (event.target as HTMLElement).getBoundingClientRect();
+        let allowed = settings ? settings.pointer_types() : this.pointerTypes;
+        if (allowed.includes(event.pointerType)) {
+            let rect = get_video_render_rect();
             const events = event_type === "pointermove" && typeof event.getCoalescedEvents === 'function' ? event.getCoalescedEvents() : [event];
             for (let event of events) {
                 this.webSocket.send(
@@ -819,7 +1442,7 @@ class PointerHandler {
                 );
             }
             if (settings.visible) {
-                settings.toggle();
+                settings.hide();
             }
         }
     }
@@ -900,6 +1523,8 @@ function frame_rate_stats() {
     fps_out.value = fps.toString();
     frame_count = 0;
     last_fps_calc = t;
+    evaluate_adaptive(fps);
+    update_debug_overlay();
     setTimeout(() => frame_rate_stats(), 1500);
 }
 
@@ -914,6 +1539,9 @@ function handle_messages(
     let sourceBuffer: SourceBuffer = null;
     let queue = [];
     const MAX_BUFFER_LENGTH = 20;  // In seconds
+    // Throttle for stream-restart recovery so a burst of append errors can't spam the server
+    // with config requests (each restart is a fresh MediaSource + IDR).
+    let last_recover = 0;
     function upd_buf() {
         if (sourceBuffer == null)
             return;
@@ -931,10 +1559,19 @@ function handle_messages(
                     sourceBuffer.appendBuffer(queue.shift());
                 } catch (err) {
                     log(LogLevel.DEBUG, "Error appending to sourceBuffer:" + err);
-                    // Drop everything, and try to pick up the stream again
+                    // Clearing the buffer alone strands the decoder with no reference until the
+                    // next IDR (gray screen that slowly repaints). Instead, request a fresh stream
+                    // so the server sends a new init segment + keyframe. Throttled so a burst of
+                    // errors doesn't spam config requests.
+                    queue = [];
                     if (sourceBuffer.updating)
                         sourceBuffer.abort();
-                    sourceBuffer.remove(0, Infinity);
+                    try { sourceBuffer.remove(0, Infinity); } catch (_) {}
+                    let now = Date.now();
+                    if (settings && now - last_recover > 1000) {
+                        last_recover = now;
+                        settings.send_server_config();
+                    }
                 }
             }
         }
@@ -964,6 +1601,10 @@ function handle_messages(
             } else if (typeof msg == "object") {
                 if ("CapturableList" in msg)
                     onCapturableList(msg["CapturableList"]);
+                else if ("Pong" in msg)
+                    on_pong(msg["Pong"]);
+                else if ("HostMetrics" in msg)
+                    perf_on_host_metrics(msg["HostMetrics"]);
                 else if ("Error" in msg)
                     alert(msg["Error"]);
                 else if ("ConfigError" in msg) {
@@ -983,18 +1624,31 @@ function handle_messages(
         upd_buf();
         frame_count += 1;
 
-        // only seek if there is data available, some browsers choke otherwise
+        // Smooth low-latency playback pacing & catch-up
+        if (video.paused) {
+            video.muted = true;
+            video.play().catch(() => {});
+        }
+
         if (video.seekable.length > 0) {
             let seek_time = video.seekable.end(video.seekable.length - 1);
-            if (video.readyState >= (settings.check_aggressive_seek.checked ? 3 : 4)
-                // but make sure to catch up if the video is more than 3 seconds behind
-                || seek_time - video.currentTime > 3) {
-                if (isFinite(seek_time))
-                    video.currentTime = seek_time;
-                else
-                    log(LogLevel.WARN, "Failed to seek to end of video.")
-            }
+            let lag = seek_time - video.currentTime;
+            if (isFinite(lag) && lag > max_buffer_lag)
+                max_buffer_lag = lag;
 
+            if (isFinite(lag) && isFinite(seek_time)) {
+                let aggressive = settings ? settings.check_aggressive_seek.checked : false;
+                if (aggressive && lag > 0.4) {
+                    // Only seek if significantly backed up (e.g. after tab switch / backgrounding)
+                    video.currentTime = seek_time;
+                    video.playbackRate = 1.0;
+                } else if (lag > 0.025) {
+                    // Smooth continuous speedup up to 1.20x to drain the buffer seamlessly
+                    video.playbackRate = Math.min(1.20, 1.0 + lag);
+                } else if (lag <= 0.010) {
+                    if (video.playbackRate !== 1.0) video.playbackRate = 1.0;
+                }
+            }
         }
     }
 }
@@ -1022,23 +1676,261 @@ function check_apis() {
     }
 }
 
+// ── Connection status affordance ──────────────────────────────────────────────
+// Updates the #conn_status pill and #connection_overlay introduced in the modernized HTML.
+// If elements are absent (older HTML), these calls are no-ops.
+function set_conn_status(state: "connecting" | "reconnecting" | "connected" | "disconnected" | "no-signal", label: string) {
+    let el = document.getElementById("conn_status");
+    if (el) {
+        let lbl = el.querySelector(".conn-status__label");
+        el.className = "conn-status conn-status--" + state;
+        if (lbl) lbl.textContent = label;
+    }
+
+    let overlay = document.getElementById("connection_overlay");
+    if (overlay) {
+        if (state === "connected") {
+            overlay.classList.add("hide");
+        } else {
+            overlay.classList.remove("hide");
+            overlay.className = "connection-overlay connection-overlay--" + state;
+
+            let titleEl = overlay.querySelector<HTMLElement>(".connection-overlay__title");
+            let textEl = overlay.querySelector<HTMLElement>(".connection-overlay__text");
+            let subEl = overlay.querySelector<HTMLElement>(".connection-overlay__sub");
+
+            switch (state) {
+                case "connecting":
+                    if (titleEl) titleEl.textContent = "Connecting to Weylus Host";
+                    if (textEl) textEl.textContent = label || "Establishing low-latency stream...";
+                    if (subEl) subEl.textContent = "Make sure the Weylus desktop panel is running on your host machine.";
+                    break;
+                case "reconnecting":
+                    if (titleEl) titleEl.textContent = "Reconnecting to Host...";
+                    if (textEl) textEl.textContent = label || "Signal interrupted. Retrying...";
+                    if (subEl) subEl.textContent = "Make sure the Weylus desktop panel is running and your tablet is on the same network.";
+                    break;
+                case "disconnected":
+                    if (titleEl) titleEl.textContent = "Disconnected from Weylus";
+                    if (textEl) textEl.textContent = label || "Connection closed.";
+                    if (subEl) subEl.textContent = "Please check the desktop host panel and refresh the page to reconnect.";
+                    break;
+                case "no-signal":
+                    if (titleEl) titleEl.textContent = "No Display Stream";
+                    if (textEl) textEl.textContent = label || "Video stream is paused.";
+                    if (subEl) subEl.textContent = "Enable video in settings or select an active window on the host.";
+                    break;
+            }
+        }
+    }
+}
+
+// ── Slider fill (WebKit doesn't support ::-moz-range-progress) ───────────────
+// Sets a CSS custom property --slider-pct on each range so the track fill
+// can be painted via a linear-gradient on the runnable track.
+function update_slider_fill(input: HTMLInputElement) {
+    let min = parseFloat(input.min) || 0;
+    let max = parseFloat(input.max) || 100;
+    let val = input.valueAsNumber;
+    let pct = ((val - min) / (max - min)) * 100;
+    input.style.setProperty("--slider-pct", pct.toFixed(2) + "%");
+}
+
+function init_slider_fills() {
+    document.querySelectorAll<HTMLInputElement>("input[type=range]").forEach(inp => {
+        update_slider_fill(inp);
+        inp.addEventListener("input", () => update_slider_fill(inp));
+    });
+}
+
+// ── Latency probing (Ping/Pong) ────────────────────────────────────────────────
+// The client stamps its own clock into a Ping; the server echoes it back verbatim in
+// a Pong, so the round-trip is measured entirely against one clock (no clock sync).
+function send_ping() {
+    if (webSocket && webSocket.readyState === WebSocket.OPEN)
+        webSocket.send(JSON.stringify({ "Ping": Math.round(performance.now()) }));
+}
+
+function on_pong(ts: number) {
+    let rtt = performance.now() - ts;
+    rtt_ms = rtt < 0 ? 0 : rtt;
+    update_link_quality();
+}
+
+function start_ping() {
+    stop_ping();
+    send_ping();
+    ping_timer = window.setInterval(send_ping, 2000);
+}
+
+function stop_ping() {
+    if (ping_timer !== null) {
+        clearInterval(ping_timer);
+        ping_timer = null;
+    }
+}
+
+// ── Link-quality indicator ─────────────────────────────────────────────────────
+function update_link_quality() {
+    let container = document.getElementById("link_quality");
+    if (!container) return;
+    let label = container.querySelector(".link-quality__label");
+    let latency = document.getElementById("latency") as HTMLOutputElement;
+
+    let state: string;
+    let text: string;
+    if (!is_connected) {
+        state = "offline"; text = "Offline";
+        if (latency) latency.value = "—";
+    } else if (rtt_ms === null) {
+        state = "unknown"; text = "Measuring…";
+        if (latency) latency.value = "—";
+    } else {
+        if (latency) latency.value = Math.round(rtt_ms) + " ms";
+        if (rtt_ms < 60) { state = "good"; text = "Good"; }
+        else if (rtt_ms < 150) { state = "fair"; text = "Fair"; }
+        else { state = "poor"; text = "Poor"; }
+    }
+    // Surface active downscaling so the fps/blurriness isn't a mystery.
+    if (is_connected && adaptive_factor < 0.999)
+        text += " · " + Math.round(adaptive_factor * 100) + "%";
+
+    container.className = "link-quality link-quality--" + state;
+    if (label) label.textContent = text;
+    update_debug_overlay();
+}
+
+// ── Adaptive quality ───────────────────────────────────────────────────────────
+// Called every stats tick. Downscales resolution when the client falls behind
+// (buffer lag builds up or fps collapses) and gradually restores it once healthy.
+function evaluate_adaptive(fps: number) {
+    let lag = max_buffer_lag;
+    max_buffer_lag = 0;
+    if (!settings || !is_connected || !settings.adaptive_enabled() || !settings.video_enabled())
+        return;
+
+    let requested_fps = frame_rate_scale(settings.frame_rate_input.valueAsNumber);
+    let starved = requested_fps > 0 && fps > 0 && fps < requested_fps * 0.6;
+    let changed = false;
+
+    if (lag > 1.0 || starved) {
+        let next = Math.max(0.25, adaptive_factor * 0.75);
+        if (next < adaptive_factor - 0.001) {
+            adaptive_factor = next;
+            changed = true;
+        }
+        adaptive_good_streak = 0;
+    } else if (lag < 0.3) {
+        adaptive_good_streak += 1;
+        if (adaptive_good_streak >= 3 && adaptive_factor < 1) {
+            adaptive_factor = Math.min(1, adaptive_factor * 1.25);
+            adaptive_good_streak = 0;
+            changed = true;
+        }
+    } else {
+        adaptive_good_streak = 0;
+    }
+
+    if (changed) {
+        log(LogLevel.DEBUG, "Adaptive quality → " + Math.round(adaptive_factor * 100)
+            + "% (lag " + lag.toFixed(2) + "s, fps " + fps + ")");
+        settings.send_server_config();
+        update_link_quality();
+    }
+}
+
+// ── Connection lifecycle (auto-reconnect with exponential backoff) ──────────────
+function connect() {
+    reconnect_timer = null;
+    set_conn_status(reconnect_attempts > 0 ? "reconnecting" : "connecting", reconnect_attempts > 0 ? "Reconnecting… (" + reconnect_attempts + ")" : "Connecting");
+    update_link_quality();
+
+    webSocket = new WebSocket(ws_url);
+    webSocket.binaryType = "arraybuffer";
+
+    if (!settings)
+        settings = new Settings(webSocket);
+    else
+        settings.webSocket = webSocket;
+
+    handlers_ready = false;
+    handle_messages(webSocket, video_el, () => {
+        // A passive display injects nothing, so keep the latency-critical path clean:
+        // never attach pointer/keyboard listeners in display mode.
+        if (!handlers_ready && !is_passive_display()) {
+            new KeyboardHandler(webSocket);
+            new PointerHandler(webSocket);
+            handlers_ready = true;
+        }
+        set_conn_status("connected", "Connected");
+    },
+        (err) => alert(err),
+        (window_names) => settings.onCapturableList(window_names)
+    );
+
+    webSocket.onopen = () => {
+        reconnect_attempts = 0;
+        is_connected = true;
+        rtt_ms = null;
+        set_conn_status("connected", "Connected");
+        update_link_quality();
+        start_ping();
+        webSocket.send('"GetCapturableList"');
+        if (!settings.video_enabled())
+            webSocket.send('"PauseVideo"');
+        settings.send_server_config();
+    };
+    webSocket.onclose = on_disconnect;
+    webSocket.onerror = on_disconnect;
+}
+
+function on_disconnect() {
+    // onerror is generally followed by onclose; only handle the first of the pair.
+    if (reconnect_timer !== null)
+        return;
+    stop_ping();
+    rtt_ms = null;
+    is_connected = false;
+    handlers_ready = false;
+    update_link_quality();
+    if (user_closed) {
+        set_conn_status("disconnected", "Disconnected");
+        return;
+    }
+    // Exponential backoff with jitter, capped at 30s.
+    let delay = Math.min(30000, 500 * Math.pow(2, reconnect_attempts)) + Math.floor(Math.random() * 400);
+    reconnect_attempts += 1;
+    set_conn_status("reconnecting", "Reconnecting… (Attempt " + reconnect_attempts + ")");
+    reconnect_timer = window.setTimeout(connect, delay);
+}
+
 function init() {
     check_apis();
 
+    // Read the session role once (BUILD-SPEC D7). The PC passes it in the URL query.
+    // NOTE: the query string is still forwarded to the WS url below verbatim — we only
+    // READ the role param here for local branching, we do not strip it.
+    let params = new URLSearchParams(window.location.search);
+    let role_param = params.get("role");
+    session_role = role_param === "display" ? "display" : "drawing";
+    if (is_passive_display())
+        document.body.classList.add("role-display");
+    // Optional: pin this client to a specific monitor/capturable (e.g. the virtual display).
+    forced_capturable = params.get("capturable");
+    // Link type (BUILD-SPEC D5): the PC passes ?link=usb to pin adaptive quality off.
+    usb_link = params.get("link") === "usb";
+
+    init_slider_fills();
+
     let protocol = document.location.protocol == "https:" ? "wss://" : "ws://";
-    let webSocket = new WebSocket(
-        protocol + window.location.hostname + ":" +
-        window.location.port + "/ws" + window.location.search
-    );
-    webSocket.binaryType = "arraybuffer";
+    ws_url = protocol + window.location.hostname + ":" +
+        window.location.port + "/ws" + window.location.search;
 
     debug_overlay = document.getElementById("debug_overlay");
-    settings = new Settings(webSocket);
-
-    let video = document.getElementById("video") as HTMLVideoElement;
+    video_el = document.getElementById("video") as HTMLVideoElement;
     let canvas = document.getElementById("canvas") as HTMLCanvasElement;
 
-    video.oncontextmenu = function(event) {
+    video_el.oncontextmenu = function(event) {
         event.preventDefault();
         event.stopPropagation();
         return false;
@@ -1065,54 +1957,36 @@ function init() {
         toggle_fullscreen_btn.parentElement.removeChild(toggle_fullscreen_btn);
     }
 
-    let handle_disconnect = (msg: string) => {
-        document.body.onclick = video.onclick = (e) => {
-            e.stopPropagation();
-            if (window.confirm(msg + " Reload page?"))
-                location.reload();
-        }
-    }
-    webSocket.onerror = () => handle_disconnect("Lost connection.");
-    webSocket.onclose = () => handle_disconnect("Connection closed.");
     window.onresize = () => {
         stretch_video();
         canvas.width = window.innerWidth * window.devicePixelRatio;
         canvas.height = window.innerHeight * window.devicePixelRatio;
+        if (!settings) return;
         let [w, h] = calc_max_video_resolution(settings.scale_video_input.valueAsNumber);
         settings.scale_video_output.value = w + "x" + h;
         settings.send_server_config();
     }
-    video.controls = false;
-    video.disableRemotePlayback = true;
-    video.onloadeddata = () => stretch_video();
-    let is_connected = false;
-    handle_messages(webSocket, video, () => {
-        if (!is_connected) {
-            new KeyboardHandler(webSocket);
-            new PointerHandler(webSocket);
-            is_connected = true;
-        }
-    },
-        (err) => alert(err),
-        (window_names) => settings.onCapturableList(window_names)
-    );
-    window.onunload = () => { webSocket.close(); }
-    webSocket.onopen = function(event) {
-        webSocket.send('"GetCapturableList"');
-        if (!settings.video_enabled())
+    video_el.controls = false;
+    video_el.disableRemotePlayback = true;
+    video_el.onloadeddata = () => stretch_video();
+
+    document.onvisibilitychange = () => {
+        if (!is_connected) return;
+        if (document.hidden) {
             webSocket.send('"PauseVideo"');
+        } else if (settings.video_enabled()) {
+            webSocket.send('"ResumeVideo"');
+        }
+    };
+    window.onunload = () => {
+        user_closed = true;
+        stop_ping();
+        if (webSocket) webSocket.close();
+    };
 
-        settings.send_server_config();
-
-        document.onvisibilitychange = () => {
-            if (document.hidden) {
-                webSocket.send('"PauseVideo"');
-            } else if (settings.video_enabled()) {
-                webSocket.send('"ResumeVideo"');
-            }
-        };
-    }
+    connect();
     frame_rate_stats();
+    perf_init();
 }
 
 // object-fit: fill; <-- this is unfortunately not supported on iOS, so we use the following

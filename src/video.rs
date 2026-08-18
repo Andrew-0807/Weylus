@@ -1,4 +1,4 @@
-use std::os::raw::{c_int, c_uchar, c_void};
+use std::os::raw::{c_char, c_int, c_uchar, c_void};
 use std::time::Instant;
 
 use tracing::warn;
@@ -16,14 +16,68 @@ extern "C" {
         try_nvenc: c_int,
         try_videotoolbox: c_int,
         try_mediafoundation: c_int,
+        usb_link: c_int,
+        hevc: c_int,
+        d3d11_device: *mut c_void,
     ) -> *mut c_void;
     fn open_video(handle: *mut c_void, err: *mut CError);
+    fn video_encoder_name(handle: *mut c_void) -> *const c_char;
     fn destroy_video_encoder(handle: *mut c_void);
     fn encode_video_frame(handle: *mut c_void, micros: c_int, err: *mut CError);
 
     fn fill_rgb(ctx: *mut c_void, data: *const u8, err: *mut CError);
     fn fill_rgb0(ctx: *mut c_void, data: *const u8, err: *mut CError);
     fn fill_bgr0(ctx: *mut c_void, data: *const u8, stride: c_int, err: *mut CError);
+}
+
+// Zero-copy GPU path (Windows/NVENC only). `fill_d3d11` copies a capturer-owned GPU texture into
+// an nvenc D3D11 pool frame; `video_encoder_is_zero_copy` reports whether that path engaged.
+#[cfg(target_os = "windows")]
+extern "C" {
+    fn fill_d3d11(
+        ctx: *mut c_void,
+        src_texture: *mut c_void,
+        src_subresource: c_int,
+        err: *mut CError,
+    );
+    fn video_encoder_is_zero_copy(handle: *mut c_void) -> c_int;
+}
+
+// Spike harness for docs/gpu-zero-copy-plan.md — probes whether this ffmpeg can feed a
+// GPU-resident D3D11 texture straight to h264_nvenc (sw_format BGRA = pure zero-copy) or
+// only NV12 (needs GPU CSC first). Run with:
+//   cargo test --lib -- --ignored --nocapture d3d11_nvenc_spike
+#[cfg(all(test, target_os = "windows"))]
+mod d3d11_spike {
+    use std::os::raw::{c_char, c_int};
+
+    extern "C" {
+        fn spike_d3d11_nvenc(use_nv12: c_int, out: *mut c_char, out_len: c_int) -> c_int;
+    }
+
+    fn run(use_nv12: bool) -> (i32, String) {
+        let mut buf = vec![0u8; 512];
+        let rc = unsafe {
+            spike_d3d11_nvenc(
+                use_nv12 as c_int,
+                buf.as_mut_ptr() as *mut c_char,
+                buf.len() as c_int,
+            )
+        };
+        let s = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr() as *const c_char) }
+            .to_string_lossy()
+            .into_owned();
+        (rc, s)
+    }
+
+    #[test]
+    #[ignore]
+    fn d3d11_nvenc_spike() {
+        let (rc_bgra, s_bgra) = run(false);
+        println!("SPIKE BGRA: rc={rc_bgra} :: {s_bgra}");
+        let (rc_nv12, s_nv12) = run(true);
+        println!("SPIKE NV12: rc={rc_nv12} :: {s_nv12}");
+    }
 }
 
 // this is used as callback in lib/encode_video.c via ffmpegs AVIOContext
@@ -62,6 +116,15 @@ pub struct EncoderOptions {
     pub try_nvenc: bool,
     pub try_videotoolbox: bool,
     pub try_mediafoundation: bool,
+    /// Calibration knob (BUILD-SPEC D5): the transport is a fat, reliable USB link,
+    /// not lossy Wi-Fi. When set, the encoder is tuned for consistent, low-latency,
+    /// high-bitrate output (steady quality) instead of biasing for a lossy link.
+    /// Default `false` keeps the historical Wi-Fi-friendly tuning.
+    pub usb_link: bool,
+    /// Encode HEVC (H.265) instead of H.264 on the NVENC path. Set per-session from the
+    /// client's negotiated codec (native MediaCodec client → true; browser/WebView → false).
+    /// Only the NVENC path honors it; other encoders stay H.264.
+    pub hevc: bool,
 }
 
 pub struct VideoEncoder {
@@ -82,6 +145,7 @@ impl VideoEncoder {
         height_out: usize,
         mut write_data: impl FnMut(&[u8]) + 'static,
         options: EncoderOptions,
+        d3d11_device: *mut c_void,
     ) -> Result<Box<Self>, CError> {
         let mut video_encoder = Box::new(Self {
             handle: std::ptr::null_mut(),
@@ -103,6 +167,9 @@ impl VideoEncoder {
                 options.try_nvenc.into(),
                 options.try_videotoolbox.into(),
                 options.try_mediafoundation.into(),
+                options.usb_link.into(),
+                options.hevc.into(),
+                d3d11_device,
             )
         };
         video_encoder.handle = handle;
@@ -148,6 +215,34 @@ impl VideoEncoder {
         }
     }
 
+    /// Zero-copy encode: hand nvenc a capturer-owned GPU texture (same D3D11 device the encoder
+    /// was created with). No CPU colour conversion, no system-memory copy. Windows/NVENC only.
+    #[cfg(target_os = "windows")]
+    pub fn encode_d3d11(&mut self, texture: *mut c_void, subresource: i32) {
+        let mut err = CError::new();
+        unsafe { fill_d3d11(self.handle, texture, subresource as c_int, &mut err) };
+        if err.is_err() {
+            warn!("Failed to fill D3D11 video frame: {}", err);
+            return;
+        }
+        unsafe {
+            encode_video_frame(
+                self.handle,
+                (Instant::now() - self.start_time).as_millis() as c_int,
+                &mut err,
+            );
+        }
+        if err.is_err() {
+            warn!("Failed to encode D3D11 video frame: {}", err);
+        }
+    }
+
+    /// Whether the zero-copy D3D11 path actually engaged (vs. the CPU/NV12 fallback).
+    #[cfg(target_os = "windows")]
+    pub fn is_zero_copy(&self) -> bool {
+        !self.handle.is_null() && unsafe { video_encoder_is_zero_copy(self.handle) } != 0
+    }
+
     pub fn check_size(
         &self,
         width_in: usize,
@@ -160,6 +255,21 @@ impl VideoEncoder {
             && (self.width_out == width_out)
             && (self.height_out == height_out)
     }
+
+    /// Name of the encoder actually opened ("h264_nvenc", "hevc_nvenc", "libx264", ...).
+    /// Confirms whether hardware encode engaged rather than silently falling back to software.
+    pub fn encoder_name(&self) -> String {
+        if self.handle.is_null() {
+            return "none".to_string();
+        }
+        unsafe {
+            let ptr = video_encoder_name(self.handle);
+            if ptr.is_null() {
+                return "none".to_string();
+            }
+            std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
+        }
+    }
 }
 
 impl Drop for VideoEncoder {
@@ -167,5 +277,44 @@ impl Drop for VideoEncoder {
         if !self.handle.is_null() {
             unsafe { destroy_video_encoder(self.handle) }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod nvenc_tests {
+    use super::*;
+
+    // Needs a real NVIDIA GPU + driver, so #[ignore] by default. Run with:
+    //   cargo test --lib -- --ignored --nocapture nvenc
+    // Confirms hardware encode actually engages (the silent fallback to software libx264 was
+    // the root cause of the black-screen/jitter instability) and that HEVC (H.265) opens.
+    fn open(hevc: bool) -> String {
+        let opts = EncoderOptions {
+            try_vaapi: false,
+            try_nvenc: true,
+            try_videotoolbox: false,
+            try_mediafoundation: false,
+            usb_link: true,
+            hevc,
+        };
+        let enc = VideoEncoder::new(1920, 1080, 1920, 1080, |_| {}, opts, std::ptr::null_mut())
+            .expect("encoder failed to open");
+        enc.encoder_name()
+    }
+
+    #[test]
+    #[ignore]
+    fn nvenc_h264_engages() {
+        let name = open(false);
+        println!("H.264 encoder opened: {name}");
+        assert_eq!(name, "h264_nvenc", "expected NVENC, got software fallback");
+    }
+
+    #[test]
+    #[ignore]
+    fn nvenc_hevc_engages() {
+        let name = open(true);
+        println!("HEVC encoder opened: {name}");
+        assert_eq!(name, "hevc_nvenc", "HEVC NVENC did not open");
     }
 }

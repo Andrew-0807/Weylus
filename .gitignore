@@ -10,3 +10,26 @@ c_helper/Cargo.lock
 *.js
 *.js.map
 *.tar.gz
+/node_modules
+/android/.gradle
+/android/build
+/www/static/ts
+*.log
+*.err
+*.pid
+phone_*.png
+
+# Weylus: real APK/driver/adb staged by scripts/build_release.ps1 (0-byte placeholders stay tracked)
+desktop/src-tauri/resources/driver/*
+!desktop/src-tauri/resources/driver/.gitkeep
+desktop/src-tauri/resources/adb/*
+!desktop/src-tauri/resources/adb/.gitkeep
+# adb is committed so a plain `cargo tauri build` bundles it too (not just build_release.ps1).
+!desktop/src-tauri/resources/adb/adb.exe
+!desktop/src-tauri/resources/adb/AdbWinApi.dll
+!desktop/src-tauri/resources/adb/AdbWinUsbApi.dll
+
+# Android release signing — SECRETS, never commit
+/android/keystore.properties
+/android/*.jks
+*.keystore

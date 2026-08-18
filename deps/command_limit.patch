@@ -1,15 +1,13 @@
 diff --git a/ffbuild/library.mak b/ffbuild/library.mak
-index ad09f20..e63196d 100644
+index dee05c5acd..604b72918f 100644
 --- a/ffbuild/library.mak
 +++ b/ffbuild/library.mak
-@@ -35,7 +35,9 @@ OBJS += $(SHLIBOBJS)
- endif
+@@ -36,7 +36,7 @@ endif
  $(SUBDIR)$(LIBNAME): $(OBJS) $(STLIBOBJS)
  	$(RM) $@
--	$(AR) $(ARFLAGS) $(AR_O) $^
-+	$(file >$@.ar.txt, $^)
-+	$(AR) $(ARFLAGS) $(AR_O) @$@.ar.txt
-+	$(RM) $@.ar.txt
- 	$(RANLIB) $@
- 
- install-headers: install-lib$(NAME)-headers install-lib$(NAME)-pkgconfig
+ ifeq ($(RESPONSE_FILES),yes)
+-	$(Q)echo $^ > $@.objs
++	$(file >$@.objs,$^)
+ 	$(AR) $(ARFLAGS) $(AR_O) @$@.objs
+ else
+ 	$(AR) $(ARFLAGS) $(AR_O) $^

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Brand tokens mirrored from www/static/style.css so native chrome matches the web UI. -->
+<resources>
+    <color name="bg_canvas">#0b0b0f</color>
+    <color name="bg_panel">#12121a</color>
+    <color name="bg_control">#1c1c26</color>
+    <color name="border">#26262e</color>
+
+    <color name="accent">#6d5cff</color>
+    <color name="accent_hover">#8577ff</color>
+    <color name="accent_active">#5b4be0</color>
+
+    <color name="fg">#f4f4f8</color>
+    <color name="fg_secondary">#9a9aa6</color>
+    <color name="fg_muted">#71717a</color>
+</resources>

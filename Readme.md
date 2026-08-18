@@ -12,6 +12,8 @@ Weylus in action with [Xournal++](https://github.com/xournalpp/xournalpp):
 * [Installation](#installation)
     * [Packages](#packages)
 * [Running](#running)
+    * [Connecting over USB (Android)](#connecting-over-usb-android)
+    * [Connection Quality & Adaptive Video](#connection-quality--adaptive-video)
     * [Fullscreen](#fullscreen)
     * [Keyboard Input](#keyboard-input)
     * [Automation](#automation)
@@ -39,6 +41,14 @@ Weylus in action with [Xournal++](https://github.com/xournalpp/xournalpp):
 - Mirror your screen to your tablet
 - Send keyboard input using physical keyboards
 - Hardware accelerated video encoding
+- Modernized tablet UI and desktop control panel with a live connection-status indicator
+- **Connect over USB** to Android devices directly from the control panel — no manual `adb`
+  commands (see [Connecting over USB](#connecting-over-usb-android))
+- **Automatic reconnect** with backoff when the connection drops, a **link-quality / latency
+  indicator**, and **adaptive video quality** that lowers resolution on weak links (see
+  [Connection Quality](#connection-quality--adaptive-video))
+- Experimental **Virtual Display** panel section that lists your monitors, so a virtual second
+  monitor shows up ready to stream
 
 The above features are available on all Operating Systems but Weylus works best on Linux. Additional
 features on Linux are:
@@ -65,16 +75,51 @@ Start Weylus, preferably set an access code in the access code box and press the
 will start a webserver running on your computer. To control your computer with your tablet you need
 to open the url `http://<address of your computer>:<port set in the menu, default is 1701>`, if
 possible Weylus will display to you the url you need to open and show a QR code with the encoded
-address. If you have a firewall running make sure to open a TCP port for the webserver (1701 by
-default) and the websocket connection (9001 by default).
+address. If you have a firewall running make sure to open a **single** TCP port for the webserver
+(1701 by default). The video and input WebSocket is served over that same port (as an HTTP
+upgrade on `/ws`), so there is no separate websocket port to open anymore.
 
 On many Linux distributions this is done with ufw:
 ```
 sudo ufw allow 1701/tcp
-sudo ufw allow 9001/tcp
 ```
 
 Please only run Weylus in networks you trust as there is no encryption to enable minimal latencies.
+
+This is the **wireless** path: as long as your tablet and computer are on the same network, open
+that URL in the tablet's browser and you are connected. For a **cable** connection over USB, see
+the next section.
+
+### Connecting over USB (Android)
+Weylus can connect an Android tablet/phone over a USB cable with no Wi-Fi at all, driven entirely
+from the control panel — no manual `adb` commands needed.
+
+1. On the Android device, enable **Developer options → USB debugging**, plug it in, and accept the
+   "Allow USB debugging?" prompt.
+2. Make sure `adb` (Android platform-tools) is installed and on your `PATH`. Weylus shells out to
+   it; if it is missing the panel will tell you.
+3. In the Weylus control panel, press **Start**, then in the **Connect via USB** section click
+   **Refresh** to list devices, pick yours, and click **Connect USB**. Weylus sets up an
+   `adb reverse` tunnel from the device back to the host port for you.
+4. On the tablet's browser open `http://127.0.0.1:1701` (matching your web port). Clicking
+   **Disconnect**, or quitting Weylus, tears the tunnel down automatically.
+
+If you prefer to do it by hand (or on a non-Android device that supports USB tethering), you can
+still set up the tunnel yourself — see the [FAQ](#faq).
+
+### Connection Quality & Adaptive Video
+The tablet UI shows a **Link** indicator (in the settings panel) with a colored status —
+Good / Fair / Poor — and the measured round-trip **latency** in milliseconds, so you can tell at a
+glance how healthy the connection is.
+
+If the connection drops (e.g. you walk out of Wi-Fi range or unplug briefly), Weylus now
+**reconnects automatically** with exponential backoff and resumes the video/input stream — no need
+to reload the page. The status pill shows `Reconnecting…` while it retries.
+
+**Adaptive Quality** (a toggle in the Video section, on by default) automatically lowers the
+streamed resolution when the link can't keep up, and restores it once things recover. The
+"Max Resolution" readout reflects the resolution actually being requested. Turn it off to always
+stream at your configured resolution regardless of link conditions.
 
 ### Fullscreen
 You may want to add a bookmark to your home screen on your tablet as this enables running Weylus in
@@ -155,7 +200,12 @@ GeForce GTX 1050 Mobile GPU) but more recent GPUs should provide higher quality.
 nvidia drivers need to be installed.
 
 #### Weylus as Second Screen
-There are a few possibilities to use Weylus to turn your tablet into a second screen.
+There are a few possibilities to use Weylus to turn your tablet into a second screen. The control
+panel also has an experimental **Virtual Display** section (enable it with
+`--show-virtual-display-section`) that lists the monitors currently attached to your computer, so
+once you create a virtual monitor with one of the methods below it appears there and in the
+tablet's capture dropdown, ready to stream. For the cross-platform design (including the Windows
+Indirect Display Driver approach) see [`docs/virtual-display-driver.md`](docs/virtual-display-driver.md).
 
 ##### Intel GPU on Xorg with Intel drivers
 Intel's drivers support creating virtual outputs that can be configured via xrandr.
@@ -361,8 +411,8 @@ and in again? You may also be running a very old kernel that does not support th
 In that case try to upgrade your system or use a newer one.
 
 Q: Why is the "Capture" drop down empty and the screen not mirrored?<br>
-A: It is possible that only the port for the webserver but not the websocket has been opened, check
-that both ports have been opened.
+A: Make sure the webserver port (1701 by default) is open in your firewall. Note that Weylus now
+serves the WebSocket over that same port, so there is no separate websocket port to open.
 
 Q: Why can I not select any windows in the "Capture" drop down and only see the whole screen.<br>
 A: If you are running Weylus on MacOS or Windows this feature is unfortunately not implemented. On
@@ -387,16 +437,17 @@ Q: Why won't my cursor move in osu! ?<br>
 A: Try disabling raw input.
 
 Q: Can I use Weylus even if there is no WiFi?<br>
-A: Probably yes! Most tablets permit setting up a WiFi hotspot that can be used to connect your
-computer and tablet. Alternatively there is USB tethering too, which can be used to setup a peer to
-peer connection between your tablet and computer over USB. Another method for Android devices is to
-setup a socket connection with
-[adb](https://developer.android.com/studio/command-line/adb#Enabling):
+A: Probably yes! For Android devices the easiest way is the built-in **Connect via USB** section in
+the control panel — see [Connecting over USB](#connecting-over-usb-android). It runs the `adb`
+tunnel for you over a plain USB cable, no Wi-Fi required.
+
+If you'd rather do it manually (or use USB tethering / a Wi-Fi hotspot), you can set up the
+[adb](https://developer.android.com/studio/command-line/adb#Enabling) tunnel yourself. Because
+Weylus now serves everything on a single port, only one reverse is needed:
 ```console
 adb reverse tcp:1701 tcp:1701
-adb reverse tcp:9001 tcp:9001
 ```
-Like that you can connect from your Android device to Weylus with the URL: `http://127.0.0.1:1701`.
+Then connect from your Android device to Weylus with the URL: `http://127.0.0.1:1701`.
 
 Weylus only requires that your devices
 are connected via the Internet Protocol and that doesn't necessarily imply WiFi.

@@ -15,72 +15,412 @@
 </head>
 
 <body>
+    <!--
+    DIRECTION: Luminous Glass (user-pinned; beats the roll — no seed key).
+    THESIS: A control panel that floats over your live artwork like an iPadOS
+      Control Center sheet — frosted, adaptive, receding. Refuses the dark
+      "terminal HUD" and its monospace-gauge cliché.
+    OWN-WORLD: Light-adaptive frosted glass sheet; grouped inset "wells" (iOS
+      settings), serene blue #2f6bff, 26/18/13px soft radii, soft offset
+      shadows, Geist geometric sans with tabular figures — zero mono chrome.
+    STORY: The artist glances over, reads state at a glance, flips one control,
+      returns to drawing; the panel never fights the canvas behind it.
+    FIRST VIEWPORT: Floating rounded glass sheet inset from the right edge over
+      live video; header = mark + "Weylus" + live status pill; below, grouped
+      wells of controls; primary actions full-width, thumb-reachable.
+    FORM: Floating control-center sheet · user-pinned direction.
+    FINISH: unreviewed and undocumented is unfinished; this build ends with the finish review, the verdict, and DESIGN.md.
+    -->
     <main id="main">
         <video id="video" autoplay muted defaultMuted playsinline disablePictureInPicture></video>
         <canvas id="canvas" class="vanish"></canvas>
-        <div id="debug_overlay" class="hide"></div>
+        <div id="debug_overlay" class="hide debug-pos-top-right">
+            <div id="debug_hud_fps_row" class="debug-hud__row">
+                <span class="debug-hud__label">FPS</span>
+                <span id="debug_hud_fps_val" class="debug-hud__value">0.0 fps</span>
+            </div>
+            <div id="debug_hud_lat_row" class="debug-hud__row">
+                <span class="debug-hud__label">RTT</span>
+                <span id="debug_hud_lat_val" class="debug-hud__value">—</span>
+            </div>
+            <div id="debug_hud_vid_row" class="debug-hud__row">
+                <span class="debug-hud__label">STREAM</span>
+                <span id="debug_hud_vid_val" class="debug-hud__value">—</span>
+            </div>
+            <div id="debug_hud_host_row" class="debug-hud__row hide">
+                <span class="debug-hud__label">HOST</span>
+                <span id="debug_hud_host_val" class="debug-hud__value">—</span>
+            </div>
+            <div id="debug_hud_ptr_row" class="debug-hud__row">
+                <span class="debug-hud__label">INPUT</span>
+                <span id="debug_hud_ptr_val" class="debug-hud__value">Idle</span>
+            </div>
+            <div id="debug_hud_raw_box" class="debug-hud__raw hide"></div>
+        </div>
+        <div id="connection_overlay" class="connection-overlay connection-overlay--connecting hide">
+            <div class="connection-overlay__card glass-panel">
+                <div class="connection-overlay__mark">
+                    <img class="weylus-mark" src="weylus-mark.png" alt="" aria-hidden="true" />
+                </div>
+                <h1 class="connection-overlay__title">Connecting to Weylus Host</h1>
+                <p class="connection-overlay__status">
+                    <span class="connection-overlay__dot"></span>
+                    <span class="connection-overlay__text">Establishing stream…</span>
+                </p>
+                <p class="connection-overlay__sub">Make sure the Weylus desktop panel is running on your host machine.</p>
+            </div>
+        </div>
     </main>
-    <div id="settings">
-        <div id="handle">⠿</div>
+
+    <button id="handle" class="glass-panel" aria-label="Toggle settings panel" type="button" tabindex="0">
+        <svg class="handle__icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+        </svg>
+    </button>
+
+    <div id="settings" class="glass-panel hide">
         <div id="settings_scroll">
-            <h2>Settings</h2>
-            <section>
-                <label for="window">Capture:</label>
-                <select id="window"></select>
-                <button id="refresh">Refresh List</button>
+            <header class="settings-header">
+                <h2>
+                    <img class="weylus-mark" src="weylus-mark.png" alt="" aria-hidden="true" />
+                    Weylus
+                </h2>
+                <div id="conn_status" class="conn-status conn-status--connecting" aria-live="polite" aria-label="Connection status">
+                    <span class="conn-status__dot"></span>
+                    <span class="conn-status__label">CONNECTING</span>
+                </div>
+            </header>
+
+            <section class="settings-section">
+                <h3 class="settings-section__title">
+                    <svg class="section__icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <rect width="20" height="14" x="2" y="3" rx="2"/>
+                        <line x1="8" x2="16" y1="21" y2="21"/>
+                        <line x1="12" x2="12" y1="17" y2="21"/>
+                    </svg>
+                    Display Capture
+                </h3>
+                <div class="field-group">
+                    <label class="field-label" for="window">Window / Display</label>
+                    <div class="select-wrap">
+                        <select id="window"></select>
+                    </div>
+                </div>
             </section>
-            <h3>Video</h3>
-            <section>
-                <label><input type="checkbox" id="enable_video" checked /> <span>Enable Video</span></label>
-                <label><input type="checkbox" id="energysaving" /> <span>Energy Saving (no video, black
-                        screen)</span></label>
-                <label><input type="checkbox" id="stretch" checked /> <span>Stretch Video</span></label>
-                <button id="fullscreen">Toggle Fullscreen</button>
-                <label {{#if (not capture_cursor_enabled)}}class="hide" {{/if}}>
-                    <input type="checkbox" id="capture_cursor" />
-                    <span>Capture Cursor</span>
+
+            <section class="settings-section">
+                <h3 class="settings-section__title">
+                    <svg class="section__icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.934a.5.5 0 0 0-.777-.416L16 11"/>
+                        <rect width="14" height="12" x="2" y="6" rx="2"/>
+                    </svg>
+                    Video Stream
+                </h3>
+
+                <label class="toggle-row">
+                    <span class="toggle-row__label">Enable Video</span>
+                    <span class="toggle">
+                        <input type="checkbox" id="enable_video" checked />
+                        <span class="toggle__track"><span class="toggle__thumb"></span></span>
+                    </span>
                 </label>
-                <label><input type="checkbox" id="aggressive_seeking" checked /> <span>Lower Latency<br>(possibly
-                        choppy)</span></label>
-                <label>Max Video Resolution: <br><input type="range" id="scale_video" min="0.1" max="2" step="0.01"
-                        value="1.8" /><output></output></label>
-                <label>Frame Rate: <br><input type="range" id="frame_rate" value="0" /><output>30</output> fps</label>
-            </section>
-            <h3>Input</h3>
-            <section>
-                <label><input type="checkbox" id="enable_mouse" checked /> <span>Enable Mouse</span></label>
-                <label><input type="checkbox" id="enable_stylus" checked /> <span>Enable Stylus</span></label>
-                <label><input type="checkbox" id="enable_touch" checked /> <span>Enable Touch</span></label>
-                <label {{#if (not uinput_enabled)}}class="hide" {{/if}}>
-                    <input type="checkbox" id="uinput_support" checked />
-                    <span>Enable uinput</span>
+
+                <label class="toggle-row">
+                    <span class="toggle-row__label">Energy Saving<span class="toggle-row__sub">No video, black screen</span></span>
+                    <span class="toggle">
+                        <input type="checkbox" id="energysaving" />
+                        <span class="toggle__track"><span class="toggle__thumb"></span></span>
+                    </span>
                 </label>
-                <label>Min pressure to generate: <br><input type="range" id="min_pressure" min="0" max="1" step="0.01"
-                        value="0" /></label>
-                <button id="custom_input_areas" {{#if (not enable_custom_input_areas)}}class="hide" {{/if}}>Custom Input
-                    Area</button>
-                <label {{#if (not enable_custom_input_areas)}}class="hide" {{/if}}><input type="checkbox"
-                        id="enable_custom_input_areas" /> <span>Enable Custom Input
-                        Area</span></label>
+
+                <label class="toggle-row">
+                    <span class="toggle-row__label">Stretch to Fill</span>
+                    <span class="toggle">
+                        <input type="checkbox" id="stretch" checked />
+                        <span class="toggle__track"><span class="toggle__thumb"></span></span>
+                    </span>
+                </label>
+
+                <button id="fullscreen" class="btn btn--secondary">
+                    <svg class="btn__icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M8 3H5a2 2 0 0 0-2 2v3"/>
+                        <path d="M21 8V5a2 2 0 0 0-2-2h-3"/>
+                        <path d="M3 16v3a2 2 0 0 0 2 2h3"/>
+                        <path d="M16 21h3a2 2 0 0 0 2-2v-3"/>
+                    </svg>
+                    FULLSCREEN
+                </button>
+
+                <label class="toggle-row {{#if (not capture_cursor_enabled)}}hide {{/if}}">
+                    <span class="toggle-row__label">Capture Cursor</span>
+                    <span class="toggle">
+                        <input type="checkbox" id="capture_cursor" />
+                        <span class="toggle__track"><span class="toggle__thumb"></span></span>
+                    </span>
+                </label>
+
+                <label class="toggle-row">
+                    <span class="toggle-row__label">Lower Latency<span class="toggle-row__sub">May be choppy</span></span>
+                    <span class="toggle">
+                        <input type="checkbox" id="aggressive_seeking" checked />
+                        <span class="toggle__track"><span class="toggle__thumb"></span></span>
+                    </span>
+                </label>
+
+                <label class="toggle-row server-owned">
+                    <span class="toggle-row__label">Adaptive Quality<span class="toggle-row__sub">Lower resolution to hold frame rate</span></span>
+                    <span class="toggle">
+                        <input type="checkbox" id="adaptive_quality" checked />
+                        <span class="toggle__track"><span class="toggle__thumb"></span></span>
+                    </span>
+                </label>
+
+                <label class="toggle-row server-owned">
+                    <span class="toggle-row__label">Force 16:9<span class="toggle-row__sub">Standard aspect instead of native</span></span>
+                    <span class="toggle">
+                        <input type="checkbox" id="force_169" />
+                        <span class="toggle__track"><span class="toggle__thumb"></span></span>
+                    </span>
+                </label>
+
+                <!-- Resolution & frame rate auto-detect from the device (native res + panel refresh).
+                     The sliders remain here as a manual override for weak links / debugging.
+                     Hidden when the desktop drives the session (it owns these via the Profile). -->
+                <details class="advanced server-owned">
+                    <summary class="advanced__summary">Advanced — manual override</summary>
+
+                    <div class="slider-field">
+                        <div class="slider-field__header">
+                            <label class="slider-field__label" for="scale_video">Max Resolution</label>
+                        </div>
+                        <input type="range" id="scale_video" min="0.1" max="2" step="0.01" value="1" />
+                        <output class="slider-field__value"></output>
+                    </div>
+
+                    <div class="slider-field">
+                        <div class="slider-field__header">
+                            <label class="slider-field__label" for="frame_rate">Frame Rate</label>
+                        </div>
+                        <input type="range" id="frame_rate" value="0" />
+                        <output class="slider-field__value slider-field__value--fps">30</output>
+                    </div>
+                </details>
             </section>
-            <section {{#if (not uinput_enabled)}}class="hide" {{/if}}>
-                <label><span>Client Name:</span><br><input type="text" id="client_name" /><br><span>Optional, useful to
-                        distinguish multiple devices.</span></label>
+
+            <section class="settings-section">
+                <h3 class="settings-section__title">
+                    <svg class="section__icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M12 19l7-7 3 3-7 7-3-3z"/>
+                        <path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/>
+                        <path d="M2 2l7.586 7.586"/>
+                        <circle cx="11" cy="11" r="2"/>
+                    </svg>
+                    Touch &amp; Stylus
+                </h3>
+
+                <label class="toggle-row server-owned">
+                    <span class="toggle-row__label">Mouse</span>
+                    <span class="toggle">
+                        <input type="checkbox" id="enable_mouse" checked />
+                        <span class="toggle__track"><span class="toggle__thumb"></span></span>
+                    </span>
+                </label>
+
+                <label class="toggle-row server-owned">
+                    <span class="toggle-row__label">Stylus</span>
+                    <span class="toggle">
+                        <input type="checkbox" id="enable_stylus" checked />
+                        <span class="toggle__track"><span class="toggle__thumb"></span></span>
+                    </span>
+                </label>
+
+                <label class="toggle-row server-owned">
+                    <span class="toggle-row__label">Touch</span>
+                    <span class="toggle">
+                        <input type="checkbox" id="enable_touch" checked />
+                        <span class="toggle__track"><span class="toggle__thumb"></span></span>
+                    </span>
+                </label>
+
+                <label class="toggle-row">
+                    <span class="toggle-row__label">Restore PC Cursor<span class="toggle-row__sub">Keep mouse on main screen after touch</span></span>
+                    <span class="toggle">
+                        <input type="checkbox" id="restore_cursor" />
+                        <span class="toggle__track"><span class="toggle__thumb"></span></span>
+                    </span>
+                </label>
+
+                <div class="slider-field">
+                    <div class="slider-field__header">
+                        <label class="slider-field__label" for="min_pressure">Min Pressure</label>
+                        <output class="slider-field__value"></output>
+                    </div>
+                    <input type="range" id="min_pressure" min="0" max="1" step="0.01" value="0" />
+                </div>
+
+                <button id="custom_input_areas" class="btn btn--secondary {{#if (not enable_custom_input_areas)}}hide{{/if}}">
+                    <svg class="btn__icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M3 3h6v6H3z"/>
+                        <path d="M15 3h6v6h-6z"/>
+                        <path d="M15 15h6v6h-6z"/>
+                        <path d="M3 15h6v6H3z"/>
+                    </svg>
+                    SET CUSTOM INPUT AREA
+                </button>
+
+                <label class="toggle-row {{#if (not enable_custom_input_areas)}}hide {{/if}}">
+                    <span class="toggle-row__label">Use Custom Input Area</span>
+                    <span class="toggle">
+                        <input type="checkbox" id="enable_custom_input_areas" />
+                        <span class="toggle__track"><span class="toggle__thumb"></span></span>
+                    </span>
+                </label>
             </section>
-            <section id="displayoptions">
-                <label id="leftylabel"><input type="checkbox" id="lefty" />Swap</label>
-                <label id="vanish">Hide until Reload</label>
+
+            <section class="settings-section {{#if (not uinput_enabled)}}hide {{/if}}">
+                <h3 class="settings-section__title">
+                    <svg class="section__icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <rect width="14" height="20" x="5" y="2" rx="2" ry="2"/>
+                        <path d="M12 18h.01"/>
+                    </svg>
+                    Device Identity
+                </h3>
+                <div class="field-group field-group--col">
+                    <label class="field-label" for="client_name">Client Name</label>
+                    <input type="text" id="client_name" class="text-input" placeholder="e.g. my-ipad" />
+                    <span class="field-hint">Optional — helps distinguish multiple devices</span>
+                </div>
             </section>
-            <section id="stats_section">
-                <label><span>FPS (receiving): </span><output id="fps">0</output></label>
+
+            <section id="displayoptions" class="settings-section settings-section--display-options">
+                <label id="leftylabel" class="display-option-btn">
+                    <input type="checkbox" id="lefty" />
+                    <span class="display-option-btn__inner">
+                        <svg class="btn__icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="m14 7-5 5 5 5"/>
+                            <path d="m19 7-5 5 5 5"/>
+                        </svg>
+                        SWAP SIDE
+                    </span>
+                </label>
+                <label id="vanish" class="display-option-btn display-option-btn--vanish">
+                    <span class="display-option-btn__inner">
+                        <svg class="btn__icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M18 6 6 18"/>
+                            <path d="m6 6 12 12"/>
+                        </svg>
+                        HIDE PANEL
+                    </span>
+                </label>
             </section>
-            <section id="debug_section">
-                <label><input type="checkbox" id="enable_debug_overlay" /> <span>Debug
-                        Overlay</span></label>
+
+            <section id="link_section" class="settings-section settings-section--stats">
+                <span class="stat-label">LINK</span>
+                <span id="link_quality" class="link-quality link-quality--offline">
+                    <span class="link-quality__dot"></span>
+                    <span class="link-quality__label">OFFLINE</span>
+                    <output id="latency" class="link-quality__latency">—</output>
+                </span>
             </section>
-            <section id="log_section" class="hide">
-                <label>Log
-                    <pre class="log" id="log" />
+
+            <section id="stats_section" class="settings-section settings-section--stats">
+                <span class="stat-label">FPS (RECEIVING)</span>
+                <output id="fps" class="stat-value">0</output>
+            </section>
+
+            <section id="debug_section" class="settings-section">
+                <h3 class="settings-section__title">
+                    <svg class="section__icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M12 20v-6M6 20V10M18 20V4"/>
+                    </svg>
+                    Debug HUD
+                </h3>
+
+                <label class="toggle-row">
+                    <span class="toggle-row__label">Debug Overlay<span class="toggle-row__sub">On-screen telemetry HUD</span></span>
+                    <span class="toggle">
+                        <input type="checkbox" id="enable_debug_overlay" />
+                        <span class="toggle__track"><span class="toggle__thumb"></span></span>
+                    </span>
+                </label>
+
+                <div id="debug_options" class="debug-options hide">
+                    <div class="field-group field-group--col">
+                        <label class="field-label" for="debug_position">HUD Position</label>
+                        <div class="select-wrap">
+                            <select id="debug_position">
+                                <option value="top-right" selected>Top Right</option>
+                                <option value="top-left">Top Left</option>
+                                <option value="bottom-right">Bottom Right</option>
+                                <option value="bottom-left">Bottom Left</option>
+                                <option value="center">Center</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <div class="debug-toggles">
+                        <label class="toggle-row">
+                            <span class="toggle-row__label">FPS<span class="toggle-row__sub">Receiving &amp; presentation rate</span></span>
+                            <span class="toggle">
+                                <input type="checkbox" id="debug_show_fps" checked />
+                                <span class="toggle__track"><span class="toggle__thumb"></span></span>
+                            </span>
+                        </label>
+
+                        <label class="toggle-row">
+                            <span class="toggle-row__label">Latency &amp; Link<span class="toggle-row__sub">RTT latency and link quality</span></span>
+                            <span class="toggle">
+                                <input type="checkbox" id="debug_show_latency" checked />
+                                <span class="toggle__track"><span class="toggle__thumb"></span></span>
+                            </span>
+                        </label>
+
+                        <label class="toggle-row">
+                            <span class="toggle-row__label">Stream &amp; Video<span class="toggle-row__sub">Resolution, buffer lag, adaptive scale</span></span>
+                            <span class="toggle">
+                                <input type="checkbox" id="debug_show_video" checked />
+                                <span class="toggle__track"><span class="toggle__thumb"></span></span>
+                            </span>
+                        </label>
+
+                        <label class="toggle-row">
+                            <span class="toggle-row__label">Host &amp; Encode<span class="toggle-row__sub">Host FPS, encode latency, queue</span></span>
+                            <span class="toggle">
+                                <input type="checkbox" id="debug_show_host" checked />
+                                <span class="toggle__track"><span class="toggle__thumb"></span></span>
+                            </span>
+                        </label>
+
+                        <label class="toggle-row">
+                            <span class="toggle-row__label">Touch &amp; Stylus<span class="toggle-row__sub">Input type, coords, pressure, tilt</span></span>
+                            <span class="toggle">
+                                <input type="checkbox" id="debug_show_pointer" checked />
+                                <span class="toggle__track"><span class="toggle__thumb"></span></span>
+                            </span>
+                        </label>
+
+                        <label class="toggle-row">
+                            <span class="toggle-row__label">Verbose Raw Events<span class="toggle-row__sub">Full 32-property PointerEvent table</span></span>
+                            <span class="toggle">
+                                <input type="checkbox" id="debug_show_raw_events" />
+                                <span class="toggle__track"><span class="toggle__thumb"></span></span>
+                            </span>
+                        </label>
+                    </div>
+                </div>
+            </section>
+
+            <section id="log_section" class="settings-section hide">
+                <h3 class="settings-section__title">
+                    <svg class="section__icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polyline points="4 17 10 11 4 5"/>
+                        <line x1="12" x2="20" y1="19" y2="19"/>
+                    </svg>
+                    Log
+                </h3>
+                <label>
+                    <pre class="log" id="log"></pre>
                 </label>
             </section>
         </div>

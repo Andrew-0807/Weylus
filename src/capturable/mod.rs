@@ -1,5 +1,6 @@
 use std::boxed::Box;
 use std::error::Error;
+#[allow(unused_imports)]
 use tracing::warn;
 
 #[cfg(target_os = "macos")]
@@ -14,11 +15,55 @@ pub mod testsrc;
 #[cfg(target_os = "windows")]
 pub mod captrs_capture;
 #[cfg(target_os = "windows")]
+pub mod direct_dxgi;
+#[cfg(target_os = "windows")]
 pub mod win_ctx;
 #[cfg(target_os = "linux")]
 pub mod x11;
+/// A GPU-resident captured frame for the zero-copy encode path (Windows DXGI + NVENC). Carries a
+/// raw `ID3D11Texture2D*` valid until the next `capture_gpu` call on the same recorder.
+pub struct GpuFrame {
+    pub texture: *mut std::ffi::c_void,
+    pub subresource: i32,
+    pub width: usize,
+    pub height: usize,
+}
+
 pub trait Recorder {
     fn capture(&mut self) -> Result<crate::video::PixelProvider<'_>, Box<dyn Error>>;
+
+    /// Block up to `timeout` for the source to produce a *new* frame.
+    /// `Ok(Some(frame))` — a new frame is ready. `Ok(None)` — timed out with no change, so
+    /// the caller should skip encoding entirely (the CPU/bandwidth win on a static screen).
+    /// Default: sources without a change/event signal fall back to `capture()`, which always
+    /// yields a frame, preserving the legacy poll behavior.
+    fn capture_changed(
+        &mut self,
+        _timeout: std::time::Duration,
+    ) -> Result<Option<crate::video::PixelProvider<'_>>, Box<dyn Error>> {
+        self.capture().map(Some)
+    }
+
+    /// D3D11 device the zero-copy encoder must share (so nvenc can copy our textures), or null if
+    /// this recorder has no GPU path. Default: none.
+    fn d3d11_device(&self) -> *mut std::ffi::c_void {
+        std::ptr::null_mut()
+    }
+
+    /// Native capture size before any scaling, if known up front. Used to decide zero-copy
+    /// eligibility (nvenc can't scale, so the GPU path only applies when no downscale is needed).
+    fn native_size(&self) -> Option<(usize, usize)> {
+        None
+    }
+
+    /// Zero-copy capture: block up to `timeout` and, on a new frame, return a GPU texture handle.
+    /// `Ok(None)` = no change within the timeout. Default: no GPU path.
+    fn capture_gpu(
+        &mut self,
+        _timeout: std::time::Duration,
+    ) -> Result<Option<GpuFrame>, Box<dyn Error>> {
+        Ok(None)
+    }
 }
 
 pub trait BoxCloneCapturable {
@@ -129,9 +174,19 @@ pub fn get_capturables(
         use crate::capturable::win_ctx::WinCtx;
         let winctx = WinCtx::new();
         for (i, o) in winctx.get_outputs().iter().enumerate() {
+            let is_virtual = crate::virtual_display::is_virtual_monitor(&o.DeviceName);
+            let raw_name = String::from_utf16_lossy(o.DeviceName.as_ref())
+                .trim_matches('\0')
+                .trim()
+                .to_string();
+            let name = if is_virtual {
+                format!("{raw_name} [Virtual Display]")
+            } else {
+                raw_name
+            };
             let captr = CaptrsCapturable::new(
                 i as u8,
-                String::from_utf16_lossy(o.DeviceName.as_ref()),
+                name,
                 o.DesktopCoordinates,
                 winctx.get_union_rect().clone(),
             );

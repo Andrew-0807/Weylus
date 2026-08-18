@@ -1,0 +1,4 @@
+"mode","target_fps","delivered_res","med_fps","min_fps","max_fps","samples","encoder","note"
+"2560x1440@90","90","2560x1440","77","38","78","19","2026-08-16T06:31:43.668254Z  INFO weylus::log: Video: 2560x1440@hevc_nvenc pix_fmt: nv12","scaled from 2048x1152"
+"1920x1080@60","60","1920x1088","59","31","59","19","2026-08-16T06:32:10.880104Z  INFO weylus::log: Video: 1920x1080@hevc_nvenc pix_fmt: nv12",""
+"1920x1080@120","120","1920x1088","119","55","120","19","2026-08-16T06:32:38.045760Z  INFO weylus::log: Video: 1920x1080@hevc_nvenc pix_fmt: nv12",""

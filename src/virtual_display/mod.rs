@@ -1,0 +1,583 @@
+//! Experimental virtual-display (second monitor) support.
+//!
+//! Weylus can stream *any* attached monitor: [`crate::capturable::get_capturables`]
+//! enumerates every display, so a second/virtual monitor shows up automatically both in the
+//! tablet's capture dropdown and in the desktop panel.
+//!
+//! This module provides display detection plus creation/removal of virtual outputs. What is
+//! actually implemented today:
+//! - **Windows:** enable/disable delegate to [`idd_ipc`], which drives the signed **MTT VDD**
+//!   Indirect Display Driver over its Named Pipe (`SETDISPLAYCOUNT`; custom modes, e.g.
+//!   2560×1440@90 — no fixed-EDID pixelation ceiling). Detection enumerates outputs via
+//!   `capturable::win_ctx`. (BUILD-SPEC D4.)
+//! - **Linux:** detection parses `xrandr --listmonitors`; enable/disable shell out to
+//!   `swaymsg`/`wlr-randr` (Wayland) or `xrandr`/`cvt` (X11). Best-effort and untested against
+//!   a live server.
+//! - **Other OSes:** unsupported.
+
+#[cfg(target_os = "windows")]
+mod idd_ipc;
+
+#[cfg(target_os = "windows")]
+mod cursor_barrier;
+
+#[cfg(target_os = "linux")]
+use std::process::Command;
+
+/// A single display currently attached to the desktop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayInfo {
+    /// Human-readable identifier (OS device name).
+    pub name: String,
+    /// Pixel dimensions, if known.
+    pub width: u32,
+    pub height: u32,
+}
+
+impl DisplayInfo {
+    pub fn describe(&self) -> String {
+        if self.width > 0 && self.height > 0 {
+            format!("{} — {}×{}", self.name, self.width, self.height)
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
+/// Snapshot of the displays attached to the desktop right now.
+#[derive(Debug, Clone, Default)]
+pub struct DisplaySnapshot {
+    pub displays: Vec<DisplayInfo>,
+    /// Set when enumeration is unavailable on this platform/build.
+    pub unsupported: bool,
+}
+
+impl DisplaySnapshot {
+    /// One-line summary suitable for a status label.
+    pub fn summary(&self) -> String {
+        if self.unsupported {
+            return "Display detection is not available on this platform.".to_string();
+        }
+        match self.displays.len() {
+            0 => "No displays detected.".to_string(),
+            1 => "1 display attached. Enable virtual display below or install driver.".to_string(),
+            n => format!("{n} displays attached (including virtual monitor)."),
+        }
+    }
+}
+
+/// Configuration for creating or enabling a virtual display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualDisplayConfig {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_rate: u32,
+}
+
+impl Default for VirtualDisplayConfig {
+    fn default() -> Self {
+        Self {
+            width: 1920,
+            height: 1080,
+            refresh_rate: 165,
+        }
+    }
+}
+
+impl VirtualDisplayConfig {
+    /// Parse a `WxH@R` mode string, e.g. `2560x1440@90`. The `x` is case-insensitive and the
+    /// `@R` refresh part is optional (defaults to 60). Returns `None` on malformed or
+    /// zero-valued input. Used by the `--virtual-display` CLI flag (no-gui path).
+    pub fn parse_mode(s: &str) -> Option<Self> {
+        let s = s.trim().to_ascii_lowercase();
+        let (res, refresh_rate) = match s.split_once('@') {
+            Some((r, hz)) => (r.trim().to_string(), hz.trim().parse::<u32>().ok()?),
+            None => (s, 60),
+        };
+        let (w, h) = res.split_once('x')?;
+        let width = w.trim().parse::<u32>().ok()?;
+        let height = h.trim().parse::<u32>().ok()?;
+        if width == 0 || height == 0 || refresh_rate == 0 {
+            return None;
+        }
+        Some(Self {
+            width,
+            height,
+            refresh_rate,
+        })
+    }
+}
+
+/// Result of an enable/disable virtual display request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VirtualDisplayResult {
+    Success(String),
+    Error(String),
+    UnsupportedPlatform,
+}
+
+/// Enumerate the displays currently attached to the desktop.
+pub fn detect() -> DisplaySnapshot {
+    detect_impl()
+}
+
+/// Enable or create a virtual monitor output.
+pub fn enable(config: &VirtualDisplayConfig) -> VirtualDisplayResult {
+    enable_impl(config)
+}
+
+/// Disable or remove the active virtual monitor output.
+pub fn disable() -> VirtualDisplayResult {
+    disable_impl()
+}
+
+/// Set the **active mode** of the attached virtual monitor to `width×height@refresh_rate`
+/// (auto-resolution P2, Windows/MTT VDD only). Deduplicated and safe to call on every client
+/// Config: a no-op when the mode is unchanged or no virtual display is attached.
+#[cfg(target_os = "windows")]
+pub fn set_mode(width: u32, height: u32, refresh_rate: u32) -> VirtualDisplayResult {
+    idd_ipc::set_active_mode(width, height, refresh_rate)
+}
+
+/// Confine the mouse cursor to the real monitors while no device is streaming, so it can't
+/// wander onto (or drag windows onto) the blank virtual display. Flash-free: the monitor stays
+/// plugged and only cursor reach is gated. No-op when no virtual display is attached, and on
+/// non-Windows platforms.
+pub fn lock_out_cursor() {
+    #[cfg(target_os = "windows")]
+    cursor_barrier::lock_out();
+}
+
+/// Release the cursor confinement set by [`lock_out_cursor`] (call when a device connects).
+pub fn release_cursor() {
+    #[cfg(target_os = "windows")]
+    cursor_barrier::release();
+}
+
+/// Check whether the display adapter/output belongs to a virtual display.
+#[cfg(target_os = "windows")]
+pub fn is_virtual_monitor(adapter_name: &[u16; 32]) -> bool {
+    cursor_barrier::is_virtual_monitor(adapter_name)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_virtual_monitor(_adapter_name: &[u16; 32]) -> bool {
+    false
+}
+
+/// Serializable snapshot of the cursor-barrier state, for the panel to show whether the
+/// barrier armed and why it did/didn't.
+///
+/// - `armed`: `lock_out` was requested and a virtual monitor was found (bounds set).
+/// - `active`: the low-level mouse hook is actually installed and confining.
+/// - `last_error`: human-readable reason arming failed (no virtual monitor / hook failure).
+#[cfg(target_os = "windows")]
+pub use cursor_barrier::BarrierStatus;
+
+#[cfg(not(target_os = "windows"))]
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct BarrierStatus {
+    pub armed: bool,
+    pub active: bool,
+    pub last_error: Option<String>,
+}
+
+/// Read the current cursor-barrier state. On non-Windows, always the default (all off).
+pub fn barrier_status() -> BarrierStatus {
+    #[cfg(target_os = "windows")]
+    {
+        cursor_barrier::status()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        BarrierStatus::default()
+    }
+}
+
+/// A URL-safe `?capturable=` hint (e.g. `"DISPLAY3"`) pointing at the attached MTT
+/// virtual monitor, or `None` if none is attached. Used by the zero-touch connect
+/// to auto-select the virtual display for `source: virtual` profiles — the client's
+/// `?capturable=<substring>` resolver matches this against `Desktop \\.\DISPLAYn`.
+/// The `\\.\` prefix is stripped because browsers mangle backslashes in URLs.
+#[cfg(target_os = "windows")]
+pub fn virtual_capturable_hint() -> Option<String> {
+    use crate::capturable::win_ctx::WinCtx;
+    WinCtx::new().get_outputs().iter().find_map(|o| {
+        if cursor_barrier::is_virtual_monitor(&o.DeviceName) {
+            let name = String::from_utf16_lossy(&o.DeviceName);
+            let name = name.trim_end_matches('\u{0}').trim();
+            Some(name.trim_start_matches(r"\\.\").to_string())
+        } else {
+            None
+        }
+    })
+}
+
+/// Poll for the virtual monitor hint with a brief timeout so newly plugged VDD displays
+/// are discovered before handing the URL to the tablet.
+#[cfg(target_os = "windows")]
+pub fn wait_for_virtual_capturable_hint(timeout: std::time::Duration) -> Option<String> {
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(hint) = virtual_capturable_hint() {
+            return Some(hint);
+        }
+        if start.elapsed() >= timeout {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn virtual_capturable_hint() -> Option<String> {
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn wait_for_virtual_capturable_hint(_timeout: std::time::Duration) -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn detect_impl() -> DisplaySnapshot {
+    use crate::capturable::win_ctx::WinCtx;
+    let ctx = WinCtx::new();
+    let displays = ctx
+        .get_outputs()
+        .iter()
+        .map(|o| {
+            let name = String::from_utf16_lossy(&o.DeviceName);
+            let name = name.trim_end_matches('\u{0}').trim().to_string();
+            let r = o.DesktopCoordinates;
+            DisplayInfo {
+                name,
+                width: (r.right - r.left).max(0) as u32,
+                height: (r.bottom - r.top).max(0) as u32,
+            }
+        })
+        .collect();
+    DisplaySnapshot {
+        displays,
+        unsupported: false,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn enable_impl(config: &VirtualDisplayConfig) -> VirtualDisplayResult {
+    // BUILD-SPEC D4: drive the signed MTT VDD Indirect Display Driver over its Named Pipe
+    // (`SETDISPLAYCOUNT`), advertising the caller's custom mode. Parsec VDD is superseded.
+    idd_ipc::enable(config)
+}
+
+#[cfg(target_os = "windows")]
+fn disable_impl() -> VirtualDisplayResult {
+    idd_ipc::disable()
+}
+
+#[cfg(target_os = "linux")]
+fn detect_impl() -> DisplaySnapshot {
+    match Command::new("xrandr").arg("--listmonitors").output() {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let displays = text.lines().filter_map(parse_xrandr_monitor_line).collect();
+            DisplaySnapshot {
+                displays,
+                unsupported: false,
+            }
+        }
+        _ => DisplaySnapshot {
+            displays: vec![],
+            unsupported: true,
+        },
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_xrandr_monitor_line(line: &str) -> Option<DisplayInfo> {
+    let line = line.trim();
+    let (idx, rest) = line.split_once(':')?;
+    if idx.trim().parse::<u32>().is_err() {
+        return None;
+    }
+    let mut parts = rest.split_whitespace();
+    let flags_name = parts.next()?;
+    let geom = parts.next()?;
+    let name = flags_name.trim_start_matches(['+', '*']).to_string();
+    let width = geom
+        .split(['x', '/', '+'])
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let height = geom
+        .split_once('x')
+        .and_then(|(_, after)| after.split(['/', '+']).next())
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    Some(DisplayInfo {
+        name,
+        width,
+        height,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn enable_impl(config: &VirtualDisplayConfig) -> VirtualDisplayResult {
+    // 1. Try Sway / Wayland headless output creation if swaymsg is available
+    if let Ok(out) = Command::new("swaymsg").arg("create_output").output() {
+        if out.status.success() {
+            let _ = Command::new("swaymsg")
+                .args([
+                    "output",
+                    "HEADLESS-1",
+                    "mode",
+                    &format!("{}x{}", config.width, config.height),
+                ])
+                .output();
+            return VirtualDisplayResult::Success(format!(
+                "Created Wayland virtual output HEADLESS-1 ({}x{}) via swaymsg",
+                config.width, config.height
+            ));
+        }
+    }
+
+    // 2. Try wlr-randr if available
+    if let Ok(out) = Command::new("wlr-randr")
+        .args([
+            "--output",
+            "HEADLESS-1",
+            "--on",
+            "--mode",
+            &format!(
+                "{}x{}@{}Hz",
+                config.width, config.height, config.refresh_rate
+            ),
+        ])
+        .output()
+    {
+        if out.status.success() {
+            return VirtualDisplayResult::Success(format!(
+                "Enabled Wayland virtual output HEADLESS-1 ({}x{}@{}) via wlr-randr",
+                config.width, config.height, config.refresh_rate
+            ));
+        }
+    }
+
+    // 3. Fallback to X11 xrandr + cvt
+    let mode_name = format!(
+        "Weylus_{}x{}_{}",
+        config.width, config.height, config.refresh_rate
+    );
+    let cvt_out = match Command::new("cvt")
+        .args([
+            config.width.to_string(),
+            config.height.to_string(),
+            config.refresh_rate.to_string(),
+        ])
+        .output()
+    {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
+        _ => {
+            return VirtualDisplayResult::Error(
+                "Failed to execute `cvt` to generate Modeline.".to_string(),
+            )
+        }
+    };
+
+    let modeline_args = match parse_cvt_modeline(&cvt_out, &mode_name) {
+        Some(args) => args,
+        None => {
+            return VirtualDisplayResult::Error(
+                "Failed to parse Modeline from `cvt` output.".to_string(),
+            )
+        }
+    };
+
+    let _ = Command::new("xrandr")
+        .arg("--newmode")
+        .args(&modeline_args)
+        .output();
+
+    let virtual_head = find_unused_xrandr_virtual_head().unwrap_or_else(|| "VIRTUAL1".to_string());
+    let _ = Command::new("xrandr")
+        .args(["--addmode", &virtual_head, &mode_name])
+        .output();
+
+    let primary_display = detect_impl().displays.first().map(|d| d.name.clone());
+    let mut xrandr_args = vec!["--output", &virtual_head, "--mode", &mode_name];
+    if let Some(ref primary) = primary_display {
+        xrandr_args.extend(["--right-of", primary]);
+    }
+
+    match Command::new("xrandr")
+        .args(&xrandr_args)
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            VirtualDisplayResult::Success(format!("Enabled X11 virtual output {virtual_head} with mode {mode_name}"))
+        }
+        _ => match Command::new("xrandr").args(["--output", &virtual_head, "--mode", &mode_name]).output() {
+            Ok(out) if out.status.success() => {
+                VirtualDisplayResult::Success(format!("Enabled X11 virtual output {virtual_head} with mode {mode_name}"))
+            }
+            _ => VirtualDisplayResult::Error(format!(
+                "Failed to enable X11 output {virtual_head}. Ensure VirtualHeads option is set in Xorg config."
+            )),
+        },
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn disable_impl() -> VirtualDisplayResult {
+    if let Ok(out) = Command::new("swaymsg")
+        .args(["output", "HEADLESS-1", "unplug"])
+        .output()
+    {
+        if out.status.success() {
+            return VirtualDisplayResult::Success(
+                "Unplugged Wayland virtual output HEADLESS-1 via swaymsg".to_string(),
+            );
+        }
+    }
+
+    if let Ok(out) = Command::new("wlr-randr")
+        .args(["--output", "HEADLESS-1", "--off"])
+        .output()
+    {
+        if out.status.success() {
+            return VirtualDisplayResult::Success(
+                "Turned off Wayland virtual output HEADLESS-1 via wlr-randr".to_string(),
+            );
+        }
+    }
+
+    let virtual_head = "VIRTUAL1";
+    match Command::new("xrandr")
+        .args(["--output", virtual_head, "--off"])
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            VirtualDisplayResult::Success(format!("Disabled X11 virtual output {virtual_head}"))
+        }
+        _ => VirtualDisplayResult::Error(
+            "Failed to turn off X11 virtual output via xrandr.".to_string(),
+        ),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_cvt_modeline(cvt_output: &str, custom_name: &str) -> Option<Vec<String>> {
+    for line in cvt_output.lines() {
+        if let Some(idx) = line.find("Modeline") {
+            let modeline_str = &line[idx + "Modeline".len()..].trim();
+            let parts: Vec<&str> = modeline_str.split_whitespace().collect();
+            if parts.len() >= 10 {
+                let mut result = vec![custom_name.to_string()];
+                for token in &parts[1..] {
+                    result.push(token.to_string());
+                }
+                return Some(result);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn find_unused_xrandr_virtual_head() -> Option<String> {
+    let out = Command::new("xrandr").output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if line.contains("VIRTUAL") && line.contains("disconnected") {
+            let name = line.split_whitespace().next()?;
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn detect_impl() -> DisplaySnapshot {
+    DisplaySnapshot {
+        displays: vec![],
+        unsupported: true,
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn enable_impl(_config: &VirtualDisplayConfig) -> VirtualDisplayResult {
+    VirtualDisplayResult::UnsupportedPlatform
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn disable_impl() -> VirtualDisplayResult {
+    VirtualDisplayResult::UnsupportedPlatform
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_has_sensible_defaults() {
+        let cfg = VirtualDisplayConfig::default();
+        assert_eq!(cfg.width, 1920);
+        assert_eq!(cfg.height, 1080);
+        assert_eq!(cfg.refresh_rate, 165);
+    }
+
+    #[test]
+    fn parse_mode_reads_wxh_at_r() {
+        let cfg = VirtualDisplayConfig::parse_mode("2560x1440@90").unwrap();
+        assert_eq!(
+            cfg,
+            VirtualDisplayConfig {
+                width: 2560,
+                height: 1440,
+                refresh_rate: 90
+            }
+        );
+        let cfg_144 = VirtualDisplayConfig::parse_mode("2560x1440@144").unwrap();
+        assert_eq!(cfg_144.refresh_rate, 144);
+        let cfg_4k_144 = VirtualDisplayConfig::parse_mode("3840x2160@144").unwrap();
+        assert_eq!(cfg_4k_144.width, 3840);
+        assert_eq!(cfg_4k_144.height, 2160);
+        assert_eq!(cfg_4k_144.refresh_rate, 144);
+
+        // Case-insensitive separator and a default refresh when `@R` is omitted.
+        let cfg = VirtualDisplayConfig::parse_mode("1920X1080").unwrap();
+        assert_eq!(cfg.width, 1920);
+        assert_eq!(cfg.height, 1080);
+        assert_eq!(cfg.refresh_rate, 60);
+        // Malformed / zero inputs are rejected.
+        assert!(VirtualDisplayConfig::parse_mode("nonsense").is_none());
+        assert!(VirtualDisplayConfig::parse_mode("0x1080@60").is_none());
+        assert!(VirtualDisplayConfig::parse_mode("1920x1080@0").is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parses_xrandr_monitor_line() {
+        let d = parse_xrandr_monitor_line(" 0: +*HDMI-1 1920/509x1080/286+0+0  HDMI-1").unwrap();
+        assert_eq!(d.name, "HDMI-1");
+        assert_eq!(d.width, 1920);
+        assert_eq!(d.height, 1080);
+
+        let d2 = parse_xrandr_monitor_line(" 1: +DP-1 2560x1440+1920+0  DP-1").unwrap();
+        assert_eq!(d2.name, "DP-1");
+        assert_eq!(d2.width, 2560);
+        assert_eq!(d2.height, 1440);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parses_cvt_modeline_correctly() {
+        let cvt_sample = r#"# 1920x1080 59.96 Hz (CVT 2.07M9) hsync: 67.16 kHz; pclk: 173.00 MHz
+Modeline "1920x1080_60.00"  173.00  1920 2048 2248 2576  1080 1083 1088 1120 -hsync +vsync"#;
+        let args = parse_cvt_modeline(cvt_sample, "Weylus_1920x1080_60").unwrap();
+        assert_eq!(args[0], "Weylus_1920x1080_60");
+        assert_eq!(args[1], "173.00");
+        assert_eq!(args[2], "1920");
+    }
+}

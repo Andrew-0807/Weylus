@@ -5,69 +5,6 @@ use clap::Parser;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
-#[derive(clap::ValueEnum, Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ThemeType {
-    Aero,
-    AquaClassic,
-    Blue,
-    Classic,
-    Dark,
-    Greybird,
-    HighContrast,
-    Metro,
-}
-
-const THEME_LIST: [ThemeType; 8] = [
-    ThemeType::Aero,
-    ThemeType::AquaClassic,
-    ThemeType::Blue,
-    ThemeType::Classic,
-    ThemeType::Dark,
-    ThemeType::Greybird,
-    ThemeType::HighContrast,
-    ThemeType::Metro,
-];
-
-impl Default for ThemeType {
-    fn default() -> Self {
-        Self::Greybird
-    }
-}
-
-impl ThemeType {
-    pub fn apply(&self) {
-        let theme = match self {
-            ThemeType::Classic => fltk_theme::ThemeType::Classic,
-            ThemeType::Aero => fltk_theme::ThemeType::Aero,
-            ThemeType::Metro => fltk_theme::ThemeType::Metro,
-            ThemeType::AquaClassic => fltk_theme::ThemeType::AquaClassic,
-            ThemeType::Greybird => fltk_theme::ThemeType::Greybird,
-            ThemeType::Blue => fltk_theme::ThemeType::Blue,
-            ThemeType::Dark => fltk_theme::ThemeType::Dark,
-            ThemeType::HighContrast => fltk_theme::ThemeType::HighContrast,
-        };
-        let theme = fltk_theme::WidgetTheme::new(theme);
-        theme.apply();
-    }
-
-    pub fn name(&self) -> String {
-        format!("{self:?}")
-    }
-
-    pub fn to_index(&self) -> i32 {
-        THEME_LIST.iter().position(|th| th == self).unwrap() as i32
-    }
-
-    pub fn from_index(i: i32) -> Self {
-        let i = i.clamp(0, THEME_LIST.len() as i32 - 1) as usize;
-        THEME_LIST[i]
-    }
-
-    pub fn themes() -> &'static [ThemeType] {
-        &THEME_LIST
-    }
-}
-
 #[derive(Serialize, Deserialize, Parser, Debug, Clone)]
 #[command(version, about, long_about = None)]
 pub struct Config {
@@ -80,35 +17,56 @@ pub struct Config {
     #[cfg(target_os = "linux")]
     #[arg(
         long,
+        default_value_t = true,
         help = "Try to use hardware acceleration through the Video Acceleration API."
     )]
+    #[serde(default = "default_true")]
     pub try_vaapi: bool,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    #[arg(long, help = "Try to use Nvidia's NVENC to encode the video via GPU.")]
-    #[serde(default)]
+    #[arg(
+        long,
+        default_value_t = true,
+        help = "Try to use Nvidia's NVENC to encode the video via GPU."
+    )]
+    #[serde(default = "default_true")]
     pub try_nvenc: bool,
     #[cfg(target_os = "macos")]
     #[arg(
         long,
+        default_value_t = true,
         help = "Try to use hardware acceleration through the VideoToolbox API."
     )]
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub try_videotoolbox: bool,
     #[cfg(target_os = "windows")]
     #[arg(
         long,
+        default_value_t = true,
         help = "Try to use hardware acceleration through the MediaFoundation API."
     )]
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub try_mediafoundation: bool,
     #[arg(long, help = "Start Weylus server immediately on program start.")]
     #[serde(default)]
     pub auto_start: bool,
-    #[arg(long, help = "Gui Theme")]
-    pub gui_theme: Option<ThemeType>,
+    /// Desktop agent (Tauri) only: start hidden to the tray instead of showing
+    /// the control panel on launch. Not a CLI arg — set from the panel toggle,
+    /// persisted in weylus.toml. The standalone binary ignores it.
+    #[arg(skip)]
+    #[serde(default)]
+    pub start_minimized: bool,
     #[arg(long, help = "Run Weylus without gui and start immediately.")]
     #[serde(default)]
     pub no_gui: bool,
+    /// Calibration knob (BUILD-SPEC D5): tune the encoder for the fat, reliable USB
+    /// link (steady high-bitrate, low-latency) instead of lossy Wi-Fi, and pin
+    /// client-side adaptive quality OFF. Default off keeps Wi-Fi-friendly behavior.
+    #[arg(
+        long,
+        help = "Tune for the USB link: steady high quality, adaptive quality off."
+    )]
+    #[serde(default)]
+    pub usb_link: bool,
     #[cfg(target_os = "linux")]
     #[arg(long, help = "Wayland/PipeWire Support.")]
     #[serde(default)]
@@ -146,6 +104,48 @@ pub struct Config {
     #[arg(long, help = "Print shell completions for given shell.")]
     #[serde(skip)]
     pub completions: Option<clap_complete::Shell>,
+
+    /// Show the "Connect via USB" panel section (Android over adb).
+    /// Shown by default now that it is functional; pass `--show-usb-section false`
+    /// to hide it (e.g. if adb is not installed and the section is just clutter).
+    #[arg(
+        long,
+        action = clap::ArgAction::Set,
+        default_value_t = true,
+        help = "Show the USB (adb) connection section in the GUI."
+    )]
+    #[serde(default = "default_true")]
+    pub show_usb_section: bool,
+
+    /// Show the virtual-display toggle section (experimental virtual monitor support).
+    #[arg(
+        long,
+        action = clap::ArgAction::Set,
+        default_value_t = true,
+        help = "Show the virtual display section in the GUI."
+    )]
+    #[serde(default = "default_true")]
+    pub show_virtual_display_section: bool,
+
+    /// In `--no-gui` mode, create the Weylus virtual display on startup and remove it on
+    /// shutdown (Ctrl-C). The GUI already has Enable/Disable buttons for this; the flag
+    /// gives the headless path the same control so a virtual second monitor can be tested
+    /// without the panel. Optional mode `WxH@R` (e.g. `2560x1440@90`); with no value it uses
+    /// 1920x1080@165. Pass `off` to remove an existing virtual display and exit. Requires the
+    /// virtual-display-rs driver — see driver/README.md. Ignored unless `--no-gui` is set.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "1920x1080@165",
+        value_name = "WxH@R",
+        help = "no-gui: create a virtual display on start (mode WxH@R, default 1920x1080@165; 'off' removes it)."
+    )]
+    #[serde(default)]
+    pub virtual_display: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 pub fn read_config() -> Option<Config> {
@@ -199,6 +199,12 @@ pub fn write_config(conf: &Config) {
     }
 }
 
+/// A `Config` with all-default values (as if invoked with no CLI args). Handy
+/// for library consumers (the Tauri desktop app) that don't parse argv.
+pub fn default_config() -> Config {
+    Config::parse_from(["weylus"])
+}
+
 pub fn get_config() -> Config {
     let args = std::env::args();
     if let Some(mut config) = read_config() {
@@ -208,5 +214,19 @@ pub fn get_config() -> Config {
         config
     } else {
         Config::parse()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    // The USB calibration knob (BUILD-SPEC D5): off by default (Wi-Fi tuning),
+    // flipped on by `--usb-link`. This is the branch the encoder tuning keys off.
+    #[test]
+    fn usb_link_flag() {
+        assert!(!Config::parse_from(["weylus"]).usb_link);
+        assert!(Config::parse_from(["weylus", "--usb-link"]).usb_link);
     }
 }

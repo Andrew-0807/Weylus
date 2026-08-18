@@ -6,8 +6,21 @@ license = "AGPL-3.0-or-later"
 edition = "2021"
 description = "Use your iPad or Android tablet as graphic tablet."
 
+# Root crate is a workspace so the sibling Tauri desktop app can depend on the
+# core lib via `path = "../.."`.
+[workspace]
+members = [".", "desktop/src-tauri"]
+
+# Both a lib (consumed by weylus-desktop) and the headless `weylus` server bin.
+[lib]
+name = "weylus"
+path = "src/lib.rs"
+
+[[bin]]
+name = "weylus"
+path = "src/main.rs"
+
 [dependencies]
-autopilot = { git = "https://github.com/H-M-H/autopilot-rs.git", rev = "63eed09c715bfb665bb23172a3930a528e11691c" }
 bitflags = { version = "^2.6", features = ["serde"] }
 bytes = "1.7.1"
 clap = { version = "4.5.18", features = ["derive"] }
@@ -15,15 +28,11 @@ clap_complete = "4.5.29"
 dirs = "^5.0"
 fastwebsockets = { version = "0.8.0", features = ["upgrade", "unstable-split"] }
 fltk = { version = "^1.5", features = ["use-wayland"] }
-fltk-theme = "^0.7.9"
 handlebars = "^6.1"
 http-body-util = "0.1.2"
 hyper = { version = "^1.4", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1.8", features = ["tokio"] }
 image = { version = "^0.25", features = ["png"], default-features = false }
-image_autopilot = { package = "image", version = "0.22.5", features = [], default-features = false }
-percent-encoding = "2.1.0"
-qrcode = "0.14.0"
 rand = "0.8.5"
 serde = { version = "^1.0", features = ["derive"] }
 serde_json = "^1.0"
@@ -35,7 +44,7 @@ tracing-subscriber = { version = "^0.3", features = ["ansi", "json"], default-fe
 url = "^2.5"
 
 [target.'cfg(windows)'.dependencies]
-winapi = { version = "0.3.9", features = ["d3d11", "d3dcommon", "dxgi", "dxgi1_2", "dxgitype"] }
+winapi = { version = "0.3.9", features = ["d3d11", "d3dcommon", "dxgi", "dxgi1_2", "dxgitype", "setupapi", "ioapiset", "fileapi", "handleapi", "errhandlingapi", "winuser", "wingdi", "consoleapi", "wincon", "libloaderapi"] }
 wio = "0.2.2"
 captrs = "^0.3.1"
 
@@ -60,6 +69,9 @@ core-graphics = "^0.24"
 bench = []
 ffmpeg-system = []
 va-static = []
+# Two-sided perf instrumentation (BUILD-SPEC "Instrumentation module" / D12).
+# OFF by default → the `metrics` module and its hot-path hooks compile out to zero cost.
+instrumentation = []
 
 [package.metadata.bundle]
 name = "Weylus"

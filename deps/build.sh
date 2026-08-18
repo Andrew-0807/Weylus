@@ -33,8 +33,11 @@ if [ "$TARGET_OS" == "windows" ]; then
         export FFMPEG_LIBRARY_PATH="-L$DIST/lib"
     else
         export CC="cl"
+        # NVENC encode (h264_nvenc/hevc_nvenc) needs only nv-codec-headers, not CUDA. We dropped
+        # --enable-cuda-llvm: the encoder no longer uses CUDA filters (scale_cuda) — it feeds NV12
+        # from system memory — so CUDA (and its clang/nvcc toolchain requirement) is dead weight.
         export FFMPEG_EXTRA_ARGS="--toolchain=msvc --enable-nvenc --enable-ffnvcodec \
-            --enable-cuda-llvm --enable-mediafoundation --enable-d3d11va"
+            --enable-mediafoundation --enable-d3d11va"
         export FFMPEG_CFLAGS="-I$DIST/include"
         export FFMPEG_LIBRARY_PATH="-LIBPATH:$DIST/lib"
     fi

@@ -10,12 +10,14 @@ use tokio::sync::mpsc::channel;
 use tracing::{error, trace, warn};
 
 use crate::capturable::{get_capturables, Capturable, Recorder};
+#[allow(unused_imports)]
 use crate::input::device::{InputDevice, InputDeviceType};
 use crate::protocol::{
     ClientConfiguration, KeyboardEvent, MessageInbound, MessageOutbound, PointerEvent,
     WeylusReceiver, WeylusSender, WheelEvent,
 };
 
+#[allow(unused_imports)]
 use crate::cerror::CErrorCode;
 use crate::video::{EncoderOptions, VideoEncoder};
 
@@ -25,6 +27,10 @@ struct VideoConfig {
     max_width: usize,
     max_height: usize,
     frame_rate: f64,
+    /// Encode HEVC for this session (negotiated per-client via Config.codec).
+    hevc: bool,
+    /// Encode with USB link profile (steady high bitrate, adaptive off).
+    usb_link: bool,
 }
 
 enum VideoCommands {
@@ -49,12 +55,18 @@ pub struct WeylusClientHandler<S, R, FnUInput> {
     video_sender: mpsc::Sender<VideoCommands>,
     input_device: Option<Box<dyn InputDevice>>,
     capturables: Vec<Box<dyn Capturable>>,
+    #[allow(dead_code)]
     on_uinput_inaccessible: FnUInput,
+    // Only read on Linux (wayland_support); encoder_options is consumed at
+    // construction, so the stored config is otherwise inert off Linux.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     config: WeylusClientConfig,
     #[cfg(target_os = "linux")]
     capture_cursor: bool,
     client_name: Option<String>,
     video_thread: JoinHandle<()>,
+    #[cfg(feature = "instrumentation")]
+    metrics: Arc<crate::metrics::Metrics>,
 }
 
 #[derive(Clone, Copy)]
@@ -62,7 +74,6 @@ pub struct WeylusClientConfig {
     pub encoder_options: EncoderOptions,
     #[cfg(target_os = "linux")]
     pub wayland_support: bool,
-    pub no_gui: bool,
 }
 
 impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
@@ -77,11 +88,23 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
         S: WeylusSender + Clone + Send + Sync + 'static,
     {
         let (video_sender, video_receiver) = mpsc::channel::<VideoCommands>();
+        #[cfg(feature = "instrumentation")]
+        let metrics = Arc::new(crate::metrics::Metrics::new());
         let video_thread = {
             let sender = sender.clone();
+            #[cfg(feature = "instrumentation")]
+            let metrics = metrics.clone();
             // offload creating the videostream to another thread to avoid blocking the thread that
             // is receiving messages from the websocket
-            spawn(move || handle_video(video_receiver, sender, config.encoder_options))
+            spawn(move || {
+                handle_video(
+                    video_receiver,
+                    sender,
+                    config.encoder_options,
+                    #[cfg(feature = "instrumentation")]
+                    metrics,
+                )
+            })
         };
 
         Self {
@@ -96,6 +119,8 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
             capture_cursor: false,
             client_name: None,
             video_thread,
+            #[cfg(feature = "instrumentation")]
+            metrics,
         }
     }
 
@@ -105,6 +130,8 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
         S: WeylusSender + Clone + Send + Sync + 'static,
         FnUInput: Fn(),
     {
+        // A device is now streaming: let the cursor reach the virtual display again.
+        crate::virtual_display::release_cursor();
         for message in self.receiver.take().unwrap() {
             match message {
                 Ok(message) => {
@@ -124,9 +151,16 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
                         MessageInbound::RestartVideo => {
                             self.video_sender.send(VideoCommands::Restart).unwrap()
                         }
+                        MessageInbound::Ping(ts) => self.send_message(MessageOutbound::Pong(ts)),
+                        // Client perf report (BUILD-SPEC D12): only recorded under the
+                        // `instrumentation` feature; a cheap no-op otherwise (see protocol.rs).
+                        MessageInbound::ClientMetrics(_report) => {
+                            #[cfg(feature = "instrumentation")]
+                            self.metrics.record_client(_report);
+                        }
                         MessageInbound::ChooseCustomInputAreas => {
                             let (sender, receiver) = std::sync::mpsc::channel();
-                            crate::gui::get_input_area(self.config.no_gui, sender);
+                            crate::input_area::get_input_area(sender);
                             let mut sender = self.sender.clone();
                             spawn(move || {
                                 while let Ok(areas) = receiver.recv() {
@@ -147,6 +181,10 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
                 }
             }
         }
+
+        // Device disconnected: re-arm the cursor barrier so nothing wanders onto the blank
+        // virtual display until a device connects again.
+        crate::virtual_display::lock_out_cursor();
 
         drop(self.video_sender);
         if let Err(err) = self.video_thread.join() {
@@ -212,12 +250,21 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
         S: WeylusSender,
         FnUInput: Fn(),
     {
+        #[allow(unused_variables)]
         let client_name_changed = if self.client_name != config.client_name {
             self.client_name = config.client_name;
             true
         } else {
             false
         };
+        if self.capturables.is_empty() {
+            self.capturables = get_capturables(
+                #[cfg(target_os = "linux")]
+                self.config.wayland_support,
+                #[cfg(target_os = "linux")]
+                self.capture_cursor,
+            );
+        }
         if config.capturable_id < self.capturables.len() {
             let capturable = self.capturables[config.capturable_id].clone();
 
@@ -251,11 +298,13 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
                 } else if let Some(d) = self.input_device.as_mut() {
                     d.set_capturable(capturable.clone());
                 }
-            } else if self.input_device.as_ref().map_or(true, |d| {
-                d.device_type() != InputDeviceType::AutoPilotDevice
-            }) {
+            } else if self
+                .input_device
+                .as_ref()
+                .map_or(true, |d| d.device_type() != InputDeviceType::Dummy)
+            {
                 self.input_device = Some(Box::new(
-                    crate::input::autopilot_device::AutoPilotDevice::new(capturable.clone()),
+                    crate::input::dummy_device::DummyInputDevice::new(capturable.clone()),
                 ));
             } else if let Some(d) = self.input_device.as_mut() {
                 d.set_capturable(capturable.clone());
@@ -264,7 +313,7 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
             #[cfg(target_os = "macos")]
             if self.input_device.is_none() {
                 self.input_device = Some(Box::new(
-                    crate::input::autopilot_device::AutoPilotDevice::new(capturable.clone()),
+                    crate::input::dummy_device::DummyInputDevice::new(capturable.clone()),
                 ));
             } else {
                 self.input_device
@@ -272,16 +321,39 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
                     .map(|d| d.set_capturable(capturable.clone()));
             }
             #[cfg(target_os = "windows")]
-            if self.input_device.is_none() {
-                self.input_device = Some(Box::new(
-                    crate::input::autopilot_device_win::WindowsInput::new(capturable.clone()),
-                ));
-            } else {
-                self.input_device
-                    .as_mut()
-                    .map(|d| d.set_capturable(capturable.clone()));
+            {
+                let restore = config.restore_cursor.unwrap_or(true);
+                if self.input_device.is_none() {
+                    let mut win_input =
+                        crate::input::windows_input::WindowsInput::new(capturable.clone());
+                    win_input.set_restore_cursor(restore);
+                    self.input_device = Some(Box::new(win_input));
+                } else if let Some(d) = self.input_device.as_mut() {
+                    d.set_capturable(capturable.clone());
+                    d.set_restore_cursor(restore);
+                }
             }
 
+            // Auto-resolution (P2): set the Windows virtual monitor to the client's exact native panel
+            // mode. Self-gating — a no-op if no virtual display is attached or the mode is
+            // unchanged — so capturing a real display just leaves the idle virtual monitor alone.
+            #[cfg(target_os = "windows")]
+            if let (Some(w), Some(h)) = (config.native_width, config.native_height) {
+                if w > 0 && h > 0 {
+                    let hz = config.native_refresh.filter(|r| *r > 0).unwrap_or(60);
+                    let w = w - (w % 2);
+                    let h = h - (h % 2);
+                    if let crate::virtual_display::VirtualDisplayResult::Error(e) =
+                        crate::virtual_display::set_mode(w, h, hz)
+                    {
+                        tracing::warn!("virtual display mode: {e}");
+                    }
+                }
+            }
+
+            let usb_link = config
+                .usb_link
+                .unwrap_or(self.config.encoder_options.usb_link);
             self.video_sender
                 .send(VideoCommands::Start(VideoConfig {
                     capturable,
@@ -289,6 +361,8 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
                     max_width: config.max_width,
                     max_height: config.max_height,
                     frame_rate: config.frame_rate,
+                    hevc: config.codec.as_deref() == Some("hevc"),
+                    usb_link,
                 }))
                 .unwrap();
         } else {
@@ -303,33 +377,64 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
 fn handle_video<S: WeylusSender + Clone + 'static>(
     receiver: mpsc::Receiver<VideoCommands>,
     mut sender: S,
-    encoder_options: EncoderOptions,
+    mut encoder_options: EncoderOptions,
+    #[cfg(feature = "instrumentation")] metrics: Arc<crate::metrics::Metrics>,
 ) {
-    const EFFECTIVE_INIFINITY: Duration = Duration::from_secs(3600 * 24 * 365 * 200);
+    #[cfg(target_os = "windows")]
+    let _win_timer = WinTimerGuard::new();
+
+    const EFFECTIVE_INFINITY: Duration = Duration::from_secs(3600 * 24 * 365 * 200);
+    // How long a single event-driven capture may block waiting for the desktop to change.
+    // Bounds the idle wake-up rate on a static screen (≈10 Hz → ~0% CPU) and the worst-case
+    // latency for servicing a pause/config command while nothing is moving.
+    const CAPTURE_BLOCK: Duration = Duration::from_millis(100);
+    // Drop-don't-buffer backpressure threshold (see below).
+    const MAX_QUEUED_MSGS: usize = 4;
 
     let mut recorder: Option<Box<dyn Recorder>> = None;
     let mut video_encoder: Option<Box<VideoEncoder>> = None;
+    // Bytes emitted by the encoder's write callback since the last frame. Lives as long
+    // as the encoder (the closure holds a clone), so it survives loop iterations that
+    // reuse the encoder. Reset to 0 before each `encode()`. Feature-gated → vanishes off.
+    #[cfg(feature = "instrumentation")]
+    let frame_bytes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
     let mut max_width = 1920;
     let mut max_height = 1080;
-    let mut frame_duration = EFFECTIVE_INIFINITY;
-    let mut last_frame = Instant::now();
+    let mut frame_duration = EFFECTIVE_INFINITY;
+    let mut next_deadline = Instant::now();
     let mut paused = false;
+    // Zero-copy GPU path (docs/gpu-zero-copy-plan.md): true when the recorder shares a D3D11
+    // device and no downscaling is needed, so we hand nvenc GPU textures instead of CPU pixels.
+    // Decided on each Start; cleared if the zero-copy encoder fails to open (→ CPU fallback).
+    #[allow(unused_mut)]
+    let mut gpu_mode = false;
 
     loop {
+        // Wait for either a command or the next capture deadline. A plain timed recv sleeps in
+        // the kernel — no busy-spin. On a static screen the blocking capture below (not this
+        // wait) is what parks the thread, keeping CPU near zero. The `next_deadline` gate is the
+        // frame-rate cap: capture never runs more often than `frame_duration`.
         let now = Instant::now();
-        let elapsed = now - last_frame;
-        let frames_passed = (elapsed.as_secs_f64() / frame_duration.as_secs_f64()) as u32;
-        let next_frame = last_frame + (frames_passed + 1) * frame_duration;
-        let timeout = next_frame - now;
-        last_frame = next_frame;
+        let wait = if paused || recorder.is_none() || frame_duration == EFFECTIVE_INFINITY {
+            EFFECTIVE_INFINITY
+        } else if now >= next_deadline {
+            Duration::ZERO
+        } else {
+            next_deadline - now
+        };
 
-        if frames_passed > 0 {
-            trace!("Dropped {frames_passed} frame(s)!");
-        }
-
-        match receiver.recv_timeout(if paused { EFFECTIVE_INIFINITY } else { timeout }) {
+        match receiver.recv_timeout(wait) {
             Ok(VideoCommands::Start(config)) => {
+                // Honor the per-client negotiated codec or link quality mode. If either flipped,
+                // drop the encoder so it's rebuilt for the new configuration.
+                if encoder_options.hevc != config.hevc
+                    || encoder_options.usb_link != config.usb_link
+                {
+                    encoder_options.hevc = config.hevc;
+                    encoder_options.usb_link = config.usb_link;
+                    video_encoder = None;
+                }
                 #[allow(unused_assignments)]
                 {
                     // gstpipewire can not handle setting a pipeline's state to Null after another
@@ -357,86 +462,241 @@ fn handle_video<S: WeylusSender + Clone + 'static>(
                         )
                     }
                 }
-                last_frame = Instant::now();
 
                 // The Duration type can not handle infinity, if the frame rate is set to 0 we just
                 // set the duration between two frames to a very long one, which is effectively
                 // infinity.
                 let d = 1.0 / config.frame_rate;
-                frame_duration = if d.is_finite() {
-                    Duration::from_secs_f64(d)
+                frame_duration = if d.is_finite() && config.frame_rate > 0.0 {
+                    Duration::from_secs_f64(d).min(EFFECTIVE_INFINITY)
                 } else {
-                    EFFECTIVE_INIFINITY
+                    EFFECTIVE_INFINITY
                 };
-                frame_duration = frame_duration.min(EFFECTIVE_INIFINITY);
+
+                // Decide zero-copy eligibility: needs a shared D3D11 device and no downscale
+                // (nvenc can't scale). The cursor is now composited on the GPU (DrawIconEx via GDI
+                // interop in direct_dxgi), so capture_cursor no longer forces the CPU path.
+                gpu_mode = std::env::var_os("WEYLUS_NO_ZEROCOPY").is_none()
+                    && recorder.as_ref().map_or(false, |r| {
+                        if r.d3d11_device().is_null() {
+                            return false;
+                        }
+                        match r.native_size() {
+                            Some((nw, nh)) if nw > 0 && nh > 0 => {
+                                let scale = (max_width as f64 / nw as f64)
+                                    .min(max_height as f64 / nh as f64);
+                                scale >= 1.0
+                            }
+                            _ => false,
+                        }
+                    });
+
+                // The cached encoder is keyed only on dimensions (check_size), not on which encode
+                // path it was built for. When cursor-capture (or downscale) toggles gpu_mode at the
+                // same resolution, a same-size encoder would wrongly survive — then we'd call
+                // encode_d3d11() on a CPU encoder (fill_d3d11 errors → frozen frame) or encode() on a
+                // zero-copy one (NV12 into a D3D11 nvenc → EINVAL). Drop it when the path flips.
+                #[cfg(target_os = "windows")]
+                if let Some(enc) = video_encoder.as_ref() {
+                    if enc.is_zero_copy() != gpu_mode {
+                        video_encoder = None;
+                    }
+                }
+
+                next_deadline = Instant::now();
+                continue;
             }
             Ok(VideoCommands::Pause) => {
                 paused = true;
+                continue;
             }
             Ok(VideoCommands::Resume) => {
                 paused = false;
+                next_deadline = Instant::now();
+                continue;
             }
             Ok(VideoCommands::Restart) => {
                 video_encoder = None;
+                continue;
             }
-            Err(RecvTimeoutError::Timeout) => {
-                if recorder.is_none() {
-                    warn!("Screen capture not initalized, can not send video frame!");
+            Err(RecvTimeoutError::Disconnected) => return,
+            // Deadline reached: fall through and capture the next frame.
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+
+        let recorder = match recorder.as_mut() {
+            Some(r) => r,
+            None => continue,
+        };
+
+        // Drop-don't-buffer backpressure: if the outbound link is backed up, skip this
+        // frame entirely instead of capturing/encoding and queuing it. Dropping a whole
+        // frame before encode keeps end-to-end latency bounded and every emitted fMP4
+        // fragment intact (dropping mid-fragment bytes would desync the client's box
+        // parser). ponytail: fixed threshold; make it adaptive if bursty links mis-drop.
+        if sender.queued() > MAX_QUEUED_MSGS {
+            trace!(
+                "Outbound link backlogged ({} queued); dropping frame",
+                sender.queued()
+            );
+            next_deadline = Instant::now() + frame_duration;
+            continue;
+        }
+
+        // Zero-copy GPU path: capture straight into a D3D11 texture and hand it to nvenc — no CPU
+        // colour conversion, no system-memory copy. Same event-driven semantics (Ok(None) = no
+        // change → skip). Falls back to the CPU path if the zero-copy encoder won't engage.
+        #[cfg(target_os = "windows")]
+        if gpu_mode {
+            let gf = match recorder.capture_gpu(CAPTURE_BLOCK) {
+                Ok(Some(gf)) => gf,
+                Ok(None) => continue,
+                Err(err) => {
+                    warn!("Error capturing screen (gpu): {}", err);
                     continue;
                 }
-                let pixel_data = recorder.as_mut().unwrap().capture();
-                if let Err(err) = pixel_data {
-                    warn!("Error capturing screen: {}", err);
-                    continue;
-                }
-                let pixel_data = pixel_data.unwrap();
-                let (width_in, height_in) = pixel_data.size();
-                let scale =
-                    (max_width as f64 / width_in as f64).min(max_height as f64 / height_in as f64);
-                // limit video to 4K
-                let scale_max = (3840.0 / width_in as f64).min(2160.0 / height_in as f64);
-                let scale = scale.min(scale_max);
-                let mut width_out = width_in;
-                let mut height_out = height_in;
-                if scale < 1.0 {
-                    width_out = (width_out as f64 * scale) as usize;
-                    height_out = (height_out as f64 * scale) as usize;
-                }
-                // video encoder is not setup or setup for encoding the wrong size: restart it
-                if video_encoder.is_none()
-                    || !video_encoder
-                        .as_ref()
-                        .unwrap()
-                        .check_size(width_in, height_in, width_out, height_out)
-                {
-                    send_message(&mut sender, MessageOutbound::NewVideo);
-                    let mut sender = sender.clone();
-                    let res = VideoEncoder::new(
-                        width_in,
-                        height_in,
-                        width_out,
-                        height_out,
-                        move |data| {
-                            if let Err(err) = sender.send_video(data) {
-                                warn!("Failed to send video frame: {err}!");
-                            }
-                        },
-                        encoder_options,
-                    );
-                    match res {
-                        Ok(r) => video_encoder = Some(r),
-                        Err(e) => {
-                            warn!("{}", e);
+            };
+            next_deadline = Instant::now() + frame_duration;
+            let (w, h) = (gf.width, gf.height);
+            if video_encoder.is_none() || !video_encoder.as_ref().unwrap().check_size(w, h, w, h) {
+                send_message(&mut sender, MessageOutbound::NewVideo);
+                let device = recorder.d3d11_device();
+                let mut sender_cl = sender.clone();
+                #[cfg(feature = "instrumentation")]
+                let frame_bytes = frame_bytes.clone();
+                let res = VideoEncoder::new(
+                    w,
+                    h,
+                    w,
+                    h,
+                    move |data| {
+                        #[cfg(feature = "instrumentation")]
+                        frame_bytes.fetch_add(data.len(), std::sync::atomic::Ordering::Relaxed);
+                        if let Err(err) = sender_cl.send_video(data) {
+                            warn!("Failed to send video frame: {err}!");
+                        }
+                    },
+                    encoder_options,
+                    device,
+                );
+                match res {
+                    Ok(enc) => {
+                        // If zero-copy didn't actually engage, drop to the CPU path so we still
+                        // stream (the CPU path consumes pixels, not a texture).
+                        if !enc.is_zero_copy() {
+                            warn!("Zero-copy D3D11 encoder unavailable; using CPU path");
+                            gpu_mode = false;
+                            video_encoder = None;
                             continue;
                         }
-                    };
+                        video_encoder = Some(enc);
+                    }
+                    Err(e) => {
+                        warn!("{}", e);
+                        gpu_mode = false;
+                        video_encoder = None;
+                        continue;
+                    }
                 }
-                let video_encoder = video_encoder.as_mut().unwrap();
-                video_encoder.encode(pixel_data);
             }
-            // stop thread once the channel is closed
-            Err(RecvTimeoutError::Disconnected) => return,
+            let video_encoder = video_encoder.as_mut().unwrap();
+            #[cfg(feature = "instrumentation")]
+            frame_bytes.store(0, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(feature = "instrumentation")]
+            let encode_start = Instant::now();
+            video_encoder.encode_d3d11(gf.texture, gf.subresource);
+            #[cfg(feature = "instrumentation")]
+            {
+                let encode_ms = encode_start.elapsed().as_secs_f64() * 1000.0;
+                let bytes = frame_bytes.load(std::sync::atomic::Ordering::Relaxed);
+                metrics.record_encode(encode_ms, bytes, 0);
+                if let Some(host) = metrics.maybe_flush() {
+                    send_message(&mut sender, MessageOutbound::HostMetrics(host));
+                }
+            }
+            continue;
+        }
+
+        // Event-driven capture: block up to CAPTURE_BLOCK for a *real* change. `Ok(None)` means
+        // nothing changed within the window → skip encode/send entirely. This is the core win:
+        // a static desktop costs one cheap blocking DXGI call, not a full re-encode per tick.
+        let pixel_data = match recorder.capture_changed(CAPTURE_BLOCK) {
+            Ok(Some(px)) => px,
+            Ok(None) => continue,
+            Err(err) => {
+                warn!("Error capturing screen: {}", err);
+                continue;
+            }
         };
+        next_deadline = Instant::now() + frame_duration;
+
+        {
+            let (width_in, height_in) = pixel_data.size();
+            let scale =
+                (max_width as f64 / width_in as f64).min(max_height as f64 / height_in as f64);
+            // Allow up to 4K+ native resolutions (4096x2560)
+            let scale_max = (4096.0 / width_in as f64).min(2560.0 / height_in as f64);
+            let scale = scale.min(scale_max);
+            let mut width_out = width_in;
+            let mut height_out = height_in;
+            if scale < 1.0 {
+                width_out = (width_out as f64 * scale) as usize;
+                height_out = (height_out as f64 * scale) as usize;
+            }
+            width_out -= width_out % 2;
+            height_out -= height_out % 2;
+            width_out = width_out.max(2);
+            height_out = height_out.max(2);
+            // video encoder is not setup or setup for encoding the wrong size: restart it
+            if video_encoder.is_none()
+                || !video_encoder
+                    .as_ref()
+                    .unwrap()
+                    .check_size(width_in, height_in, width_out, height_out)
+            {
+                send_message(&mut sender, MessageOutbound::NewVideo);
+                let mut sender = sender.clone();
+                #[cfg(feature = "instrumentation")]
+                let frame_bytes = frame_bytes.clone();
+                let res = VideoEncoder::new(
+                    width_in,
+                    height_in,
+                    width_out,
+                    height_out,
+                    move |data| {
+                        #[cfg(feature = "instrumentation")]
+                        frame_bytes.fetch_add(data.len(), std::sync::atomic::Ordering::Relaxed);
+                        if let Err(err) = sender.send_video(data) {
+                            warn!("Failed to send video frame: {err}!");
+                        }
+                    },
+                    encoder_options,
+                    std::ptr::null_mut(), // CPU path: no shared D3D11 device
+                );
+                match res {
+                    Ok(r) => video_encoder = Some(r),
+                    Err(e) => {
+                        warn!("{}", e);
+                        continue;
+                    }
+                };
+            }
+            let video_encoder = video_encoder.as_mut().unwrap();
+            #[cfg(feature = "instrumentation")]
+            frame_bytes.store(0, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(feature = "instrumentation")]
+            let encode_start = Instant::now();
+            video_encoder.encode(pixel_data);
+            #[cfg(feature = "instrumentation")]
+            {
+                let encode_ms = encode_start.elapsed().as_secs_f64() * 1000.0;
+                let bytes = frame_bytes.load(std::sync::atomic::Ordering::Relaxed);
+                metrics.record_encode(encode_ms, bytes, 0);
+                if let Some(host) = metrics.maybe_flush() {
+                    send_message(&mut sender, MessageOutbound::HostMetrics(host));
+                }
+            }
+        }
     }
 }
 
@@ -458,7 +718,7 @@ impl WeylusReceiver for WsWeylusReceiver {
 
 pub enum WsMessage {
     Frame(Frame<'static>),
-    Video(Vec<u8>),
+    Video(bytes::Bytes),
     MessageOutbound(MessageOutbound),
 }
 
@@ -478,7 +738,12 @@ impl WeylusSender for WsWeylusSender {
     }
 
     fn send_video(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
-        self.sender.blocking_send(WsMessage::Video(bytes.to_vec()))
+        self.sender
+            .blocking_send(WsMessage::Video(bytes::Bytes::copy_from_slice(bytes)))
+    }
+
+    fn queued(&self) -> usize {
+        self.sender.max_capacity() - self.sender.capacity()
     }
 }
 
@@ -490,8 +755,8 @@ pub fn weylus_websocket_channel(
 
     let mut rx = FragmentCollectorRead::new(rx);
 
-    let (sender_inbound, receiver_inbound) = channel::<MessageInbound>(32);
-    let (sender_outbound, mut receiver_outbound) = channel::<WsMessage>(32);
+    let (sender_inbound, receiver_inbound) = channel::<MessageInbound>(128);
+    let (sender_outbound, mut receiver_outbound) = channel::<WsMessage>(512);
 
     {
         let sender_outbound = sender_outbound.clone();
@@ -550,7 +815,10 @@ pub fn weylus_websocket_channel(
                     }
                 }
                 WsMessage::Video(data) => {
-                    if let Err(err) = tx.write_frame(Frame::binary(data.into())).await {
+                    if let Err(err) = tx
+                        .write_frame(Frame::binary(fastwebsockets::Payload::Borrowed(&data)))
+                        .await
+                    {
                         if let WebSocketError::ConnectionClosed = err {
                             break;
                         }
@@ -579,4 +847,58 @@ pub fn weylus_websocket_channel(
             recv: receiver_inbound,
         },
     )
+}
+
+#[cfg(test)]
+mod backpressure_tests {
+    use super::*;
+    use crate::protocol::MessageOutbound;
+
+    // Guards the drop-don't-buffer signal: queued() must rise as messages back up (easy to get
+    // `max_capacity - capacity` inverted). try_send keeps this sync — no runtime needed.
+    #[test]
+    fn queued_reflects_channel_backlog() {
+        let (tx, _rx) = tokio::sync::mpsc::channel::<WsMessage>(4);
+        let sender = WsWeylusSender { sender: tx };
+        assert_eq!(sender.queued(), 0);
+        sender
+            .sender
+            .try_send(WsMessage::MessageOutbound(MessageOutbound::NewVideo))
+            .unwrap();
+        sender
+            .sender
+            .try_send(WsMessage::MessageOutbound(MessageOutbound::NewVideo))
+            .unwrap();
+        assert_eq!(sender.queued(), 2);
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct WinTimerGuard;
+
+#[cfg(target_os = "windows")]
+impl WinTimerGuard {
+    fn new() -> Self {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(uPeriod: u32) -> u32;
+        }
+        unsafe {
+            timeBeginPeriod(1);
+        }
+        Self
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WinTimerGuard {
+    fn drop(&mut self) {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeEndPeriod(uPeriod: u32) -> u32;
+        }
+        unsafe {
+            timeEndPeriod(1);
+        }
+    }
 }

@@ -38,9 +38,7 @@ fn get_adapter_outputs(adapter: &IDXGIAdapter1) -> Vec<ComPtr<IDXGIOutput>> {
                 let mut out_desc = zeroed();
                 (*output).GetDesc(&mut out_desc);
                 if out_desc.AttachedToDesktop != 0 {
-                    outputs.push(ComPtr::from_raw(output))
-                } else {
-                    break;
+                    outputs.push(ComPtr::from_raw(output));
                 }
             }
         }
@@ -61,20 +59,28 @@ impl WinCtx {
         unsafe {
             union = mem::zeroed();
             let factory = create_dxgi_factory_1();
-            let mut adapter = ptr::null_mut();
-            if factory.EnumAdapters1(0, &mut adapter) != DXGI_ERROR_NOT_FOUND {
-                let adp = ComPtr::from_raw(adapter);
-                let outputs = get_adapter_outputs(&adp);
-                for o in outputs {
-                    let mut desc: DXGI_OUTPUT_DESC = mem::zeroed();
-                    o.GetDesc(ptr::addr_of_mut!(desc));
-                    desktops.push(desc);
-                    UnionRect(
-                        ptr::addr_of_mut!(union),
-                        ptr::addr_of!(union),
-                        ptr::addr_of!(desc.DesktopCoordinates),
-                    );
+            let mut adapter_idx = 0;
+            loop {
+                let mut adapter = ptr::null_mut();
+                let hr = factory.EnumAdapters1(adapter_idx, &mut adapter);
+                if hr_failed(hr) {
+                    break;
                 }
+                if !adapter.is_null() {
+                    let adp = ComPtr::from_raw(adapter);
+                    let outputs = get_adapter_outputs(&adp);
+                    for o in outputs {
+                        let mut desc: DXGI_OUTPUT_DESC = mem::zeroed();
+                        o.GetDesc(ptr::addr_of_mut!(desc));
+                        desktops.push(desc);
+                        UnionRect(
+                            ptr::addr_of_mut!(union),
+                            ptr::addr_of!(union),
+                            ptr::addr_of!(desc.DesktopCoordinates),
+                        );
+                    }
+                }
+                adapter_idx += 1;
             }
         }
         WinCtx {

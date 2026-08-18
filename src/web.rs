@@ -25,7 +25,7 @@ use crate::websocket::{weylus_websocket_channel, WeylusClientConfig, WeylusClien
 #[derive(Debug)]
 pub enum WebStartUpMessage {
     Start,
-    Error,
+    Error(String),
 }
 
 pub enum Web2UiMessage {
@@ -36,6 +36,16 @@ pub const INDEX_HTML: &str = std::include_str!("../www/templates/index.html");
 pub const ACCESS_HTML: &str = std::include_str!("../www/static/access_code.html");
 pub const STYLE_CSS: &str = std::include_str!("../www/static/style.css");
 pub const LIB_JS: &str = std::include_str!("../www/static/lib.js");
+pub const MARK_PNG: &[u8] = std::include_bytes!("../www/static/weylus-mark.png");
+pub const FONT_GEIST_REGULAR: &[u8] =
+    std::include_bytes!("../www/static/fonts/Geist-Regular.woff2");
+pub const FONT_GEIST_MEDIUM: &[u8] = std::include_bytes!("../www/static/fonts/Geist-Medium.woff2");
+pub const FONT_GEIST_SEMIBOLD: &[u8] =
+    std::include_bytes!("../www/static/fonts/Geist-SemiBold.woff2");
+pub const FONT_GEISTMONO_REGULAR: &[u8] =
+    std::include_bytes!("../www/static/fonts/GeistMono-Regular.woff2");
+pub const FONT_GEISTMONO_MEDIUM: &[u8] =
+    std::include_bytes!("../www/static/fonts/GeistMono-Medium.woff2");
 
 #[derive(Serialize)]
 struct IndexTemplateContext {
@@ -50,7 +60,20 @@ fn response_from_str(s: &str, content_type: &str) -> Response<Full<Bytes>> {
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", content_type)
+        // index/access/style/lib are edited during design work; never let a
+        // browser serve a stale copy. Fonts/mark (response_from_bytes) stay
+        // immutable since they don't change.
+        .header("cache-control", "no-cache")
         .body(s.to_string().into())
+        .unwrap()
+}
+
+fn response_from_bytes(b: &'static [u8], content_type: &str) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", content_type)
+        .header("cache-control", "public, max-age=31536000, immutable")
+        .body(Bytes::from_static(b).into())
         .unwrap()
 }
 
@@ -125,7 +148,7 @@ async fn serve(
             let config = IndexTemplateContext {
                 access_code: context.web_config.access_code.clone(),
                 uinput_enabled: cfg!(target_os = "linux"),
-                capture_cursor_enabled: cfg!(not(target_os = "windows")),
+                capture_cursor_enabled: true,
                 log_level: crate::log::get_log_level().to_string(),
                 enable_custom_input_areas: context.web_config.enable_custom_input_areas,
             };
@@ -213,6 +236,22 @@ async fn serve(
         )
         .await
         .map(|r| r.boxed())),
+        "/weylus-mark.png" => Ok(response_from_bytes(MARK_PNG, "image/png").map(|r| r.boxed())),
+        "/fonts/Geist-Regular.woff2" => {
+            Ok(response_from_bytes(FONT_GEIST_REGULAR, "font/woff2").map(|r| r.boxed()))
+        }
+        "/fonts/Geist-Medium.woff2" => {
+            Ok(response_from_bytes(FONT_GEIST_MEDIUM, "font/woff2").map(|r| r.boxed()))
+        }
+        "/fonts/Geist-SemiBold.woff2" => {
+            Ok(response_from_bytes(FONT_GEIST_SEMIBOLD, "font/woff2").map(|r| r.boxed()))
+        }
+        "/fonts/GeistMono-Regular.woff2" => {
+            Ok(response_from_bytes(FONT_GEISTMONO_REGULAR, "font/woff2").map(|r| r.boxed()))
+        }
+        "/fonts/GeistMono-Medium.woff2" => {
+            Ok(response_from_bytes(FONT_GEISTMONO_MEDIUM, "font/woff2").map(|r| r.boxed()))
+        }
         _ => Ok(response_not_found().map(|r| r.boxed())),
     }
 }
@@ -266,8 +305,9 @@ async fn run_server(
     let listener = match TcpListener::bind(addr).await {
         Ok(listener) => listener,
         Err(err) => {
-            error!("Failed to bind to socket: {err}.");
-            sender_startup.send(WebStartUpMessage::Error).unwrap();
+            let msg = format!("Failed to bind {addr}: {err}");
+            error!("{msg}");
+            let _ = sender_startup.send(WebStartUpMessage::Error(msg));
             return;
         }
     };
@@ -301,6 +341,10 @@ async fn run_server(
         };
 
         debug!(address = ?remote_address, "Client connected.");
+
+        if let Err(err) = tcp.set_nodelay(true) {
+            warn!("Failed to set TCP_NODELAY on connection ({remote_address}): {err}.");
+        }
 
         let io = TokioIo::new(tcp);
 

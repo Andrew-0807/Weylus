@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Text input: control surface, 10px radius, hairline border (matches .text-input). -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="@color/bg_control" />
+    <corners android:radius="10dp" />
+    <stroke android:width="1dp" android:color="@color/border" />
+</shape>

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Cold-start window background: dark canvas with the centered mark, so launch never flashes white. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@color/bg_canvas" />
+    <item android:gravity="center">
+        <bitmap android:src="@drawable/weylus_mark" android:gravity="center" />
+    </item>
+</layer-list>

@@ -27,8 +27,25 @@ fi
 
 if [ "$TARGET_OS" == "windows" ] && [ "$HOST_OS" == "windows" ]; then
     cd ffmpeg
-    git apply ../command_limit.patch
-    git apply ../awk.patch
+    # Apply each Windows patch only if it still applies to the pinned ffmpeg
+    # revision. Upstream sometimes adopts a fix natively (e.g. n8.0 ships native
+    # RESPONSE_FILES support, making command_limit.patch obsolete), which would
+    # otherwise abort the build on a "patch does not apply" error after a dep bump.
+    for p in command_limit awk; do
+        if git apply --check "../$p.patch" 2>/dev/null; then
+            git apply "../$p.patch"
+            echo "applied $p.patch"
+        elif git apply --check --reverse "../$p.patch" 2>/dev/null; then
+            echo "$p.patch already applied"
+        else
+            if [ "$p" == "awk" ]; then
+                echo "ERROR: Failed to apply mandatory patch $p.patch" >&2
+                exit 1
+            else
+                echo "skipping $p.patch (obsolete for this ffmpeg revision)"
+            fi
+        fi
+    done
 fi
 
 

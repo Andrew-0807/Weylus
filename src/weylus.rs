@@ -24,7 +24,7 @@ impl Weylus {
         &mut self,
         config: &Config,
         mut on_web_message: impl FnMut(Web2UiMessage) + Send + 'static,
-    ) -> bool {
+    ) -> Result<(), String> {
         let encoder_options = EncoderOptions {
             #[cfg(target_os = "linux")]
             try_vaapi: config.try_vaapi,
@@ -45,6 +45,12 @@ impl Weylus {
             try_mediafoundation: config.try_mediafoundation,
             #[cfg(not(target_os = "windows"))]
             try_mediafoundation: false,
+
+            usb_link: config.usb_link,
+
+            // Default H.264; the per-session codec (HEVC for the native display client) is
+            // negotiated later and overrides this per connection.
+            hevc: false,
         };
 
         let (sender_ui, mut receiver_ui) = tokio::sync::mpsc::channel(100);
@@ -70,24 +76,24 @@ impl Weylus {
                 encoder_options,
                 #[cfg(target_os = "linux")]
                 wayland_support: config.wayland_support,
-                no_gui: config.no_gui,
             },
         );
 
         match receiver_startup.blocking_recv() {
             Ok(WebStartUpMessage::Start) => (),
-            Ok(WebStartUpMessage::Error) => {
+            Ok(WebStartUpMessage::Error(err_msg)) => {
                 if web_thread.join().is_err() {
                     error!("Webserver thread panicked.");
                 }
-                return false;
+                return Err(err_msg);
             }
             Err(err) => {
-                error!("Error communicating with webserver thread: {}", err);
+                let msg = format!("Error communicating with webserver thread: {}", err);
+                error!("{msg}");
                 if web_thread.join().is_err() {
                     error!("Webserver thread panicked.");
                 }
-                return false;
+                return Err(msg);
             }
         }
         self.web_thread = Some(web_thread);
@@ -96,7 +102,7 @@ impl Weylus {
                 on_web_message(msg);
             }
         });
-        true
+        Ok(())
     }
 
     pub fn stop(&mut self) {
