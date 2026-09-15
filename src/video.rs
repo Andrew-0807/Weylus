@@ -138,6 +138,11 @@ pub struct VideoEncoder {
 }
 
 impl VideoEncoder {
+    /// `d3d11_device` must be null (CPU path) or a live `ID3D11Device` that outlives the
+    /// encoder — it is handed to ffmpeg, which dereferences it. Every caller gets it from the
+    /// recorder that owns the device, so the pointer is not a caller-chosen value; the encoder
+    /// is otherwise entirely safe to construct, which is why this is not an `unsafe fn`.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn new(
         width_in: usize,
         height_in: usize,
@@ -228,7 +233,11 @@ impl VideoEncoder {
 
     /// Zero-copy encode: hand nvenc a capturer-owned GPU texture (same D3D11 device the encoder
     /// was created with). No CPU colour conversion, no system-memory copy. Windows/NVENC only.
+    ///
+    /// `texture` must be a live `ID3D11Texture2D` on that same device; it comes from the
+    /// capturer's current acquired frame, which is held until the next acquire.
     #[cfg(target_os = "windows")]
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn encode_d3d11(&mut self, texture: *mut c_void, subresource: i32) {
         let mut err = CError::new();
         unsafe { fill_d3d11(self.handle, texture, subresource as c_int, &mut err) };
