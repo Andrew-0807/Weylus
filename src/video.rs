@@ -1,7 +1,7 @@
 use std::os::raw::{c_char, c_int, c_uchar, c_void};
 use std::time::Instant;
 
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::cerror::CError;
 
@@ -179,6 +179,17 @@ impl VideoEncoder {
         if err.is_err() {
             return Err(err);
         }
+        // Which encoder actually opened decides whether encoding costs a few percent of a core
+        // or several cores: a silent fallback from h264_nvenc to libx264 was previously
+        // invisible at runtime. Logged once per encoder, not per frame.
+        info!(
+            "Video encoder opened: {} ({}x{} -> {}x{})",
+            video_encoder.encoder_name(),
+            width_in,
+            height_in,
+            width_out,
+            height_out
+        );
         Ok(video_encoder)
     }
 

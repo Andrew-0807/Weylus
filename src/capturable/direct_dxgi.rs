@@ -48,7 +48,21 @@ pub struct DirectDxgiCapturer {
     // Output's desktop origin (physical px, DPI-aware) for translating the global cursor position.
     out_left: i32,
     out_top: i32,
+    // When duplication is lost, re-initialising costs a DXGI factory, a D3D11 device and a
+    // staging texture. Without a floor between attempts the capture loop retries that every
+    // frame for as long as the cause persists (fullscreen/protected content, topology churn),
+    // which burns more CPU than streaming does. Timestamp of the last attempt.
+    last_init_attempt: Option<std::time::Instant>,
+    // The first frame after (re)initialising duplication is always delivered, even if DXGI
+    // reports no present. Otherwise a stream that starts on a motionless desktop would show
+    // nothing at all until something on screen changed.
+    first_frame_pending: bool,
 }
+
+/// Minimum spacing between DXGI re-initialisation attempts after access loss.
+// ponytail: flat interval, not exponential backoff; a fixed floor is enough to bound the cost.
+#[cfg(target_os = "windows")]
+const INIT_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
 #[cfg(target_os = "windows")]
 impl DirectDxgiCapturer {
@@ -66,6 +80,8 @@ impl DirectDxgiCapturer {
             cursor_tex: None,
             out_left: 0,
             out_top: 0,
+            last_init_attempt: None,
+            first_frame_pending: true,
         };
 
         if capturer.init_dxgi() {
@@ -217,6 +233,36 @@ impl DirectDxgiCapturer {
         }
     }
 
+    /// Duplication is down and the next attempt isn't due yet. Park for (at most) the caller's
+    /// own timeout before reporting failure, so it waits out the backoff in a sleep instead of
+    /// hammering us in a tight retry loop — which would cost more CPU than the storm we're
+    /// throttling.
+    fn park_until_retry(&self, timeout_ms: u32) {
+        let nap = park_duration(
+            self.last_init_attempt,
+            std::time::Instant::now(),
+            timeout_ms,
+        );
+        if !nap.is_zero() {
+            std::thread::sleep(nap);
+        }
+    }
+
+    /// Re-establish duplication after access loss, but no more often than
+    /// `INIT_RETRY_INTERVAL`. Returns whether duplication is usable now.
+    fn reinit_dxgi(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        if !retry_due(self.last_init_attempt, now) {
+            return false;
+        }
+        self.last_init_attempt = Some(now);
+        let ok = self.init_dxgi();
+        if ok {
+            self.first_frame_pending = true;
+        }
+        ok
+    }
+
     pub fn geometry(&self) -> (usize, usize) {
         (self.width, self.height)
     }
@@ -253,67 +299,89 @@ impl DirectDxgiCapturer {
         timeout_ms: u32,
         draw_cursor: bool,
     ) -> Result<Option<*mut std::ffi::c_void>, ()> {
-        if self.duplication.is_none() && !self.init_dxgi() {
+        if self.duplication.is_none() && !self.reinit_dxgi() {
+            self.park_until_retry(timeout_ms);
             return Err(());
         }
         self.release_outstanding();
-        // Clone the COM ptrs so we don't hold a borrow of `self` across the cursor-overlay path
-        // (which needs &mut self to lazily create the overlay texture).
-        let dupl = match self.duplication.as_ref() {
-            Some(d) => d.clone(),
-            None => return Err(()),
-        };
-        unsafe {
-            let mut frame_info: DXGI_OUTDUPL_FRAME_INFO = zeroed();
-            let mut resource_ptr: *mut IDXGIResource = ptr::null_mut();
-            let hr = dupl.AcquireNextFrame(
-                timeout_ms,
-                &mut frame_info,
-                &mut resource_ptr as *mut *mut IDXGIResource as *mut *mut _,
-            );
-            if hr == DXGI_ERROR_WAIT_TIMEOUT {
-                return Ok(None);
-            }
-            if hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL {
-                self.duplication = None;
-                self.staging = None;
-                return Err(());
-            }
-            if hr < 0 || resource_ptr.is_null() {
-                return Ok(None);
-            }
-            let resource = ComPtr::from_raw(resource_ptr);
-            let mut tex_ptr: *mut ID3D11Texture2D = ptr::null_mut();
-            let hr = resource.QueryInterface(
-                &IID_ID3D11Texture2D,
-                &mut tex_ptr as *mut *mut ID3D11Texture2D as *mut *mut winapi::ctypes::c_void,
-            );
-            if hr < 0 || tex_ptr.is_null() {
-                dupl.ReleaseFrame();
-                return Ok(None);
-            }
-            let tex = ComPtr::from_raw(tex_ptr);
-
-            // Cursor-overlay path: copy the desktop into our owned GDI-compatible texture, draw the
-            // OS cursor onto it, and hand that to the encoder. Because we copy, we can release the
-            // DXGI frame immediately (no hold across the encode).
-            if draw_cursor {
-                if let Some(owned) = self.ensure_cursor_tex() {
-                    if let Some(context) = self.context.as_ref() {
-                        context.CopyResource(owned.as_raw() as *mut _, tex.as_raw() as *mut _);
-                    }
-                    dupl.ReleaseFrame();
-                    self.draw_cursor_gdi(&owned);
-                    return Ok(Some(owned.as_raw() as *mut std::ffi::c_void));
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
+        loop {
+            let timeout_ms = remaining_ms(deadline, std::time::Instant::now());
+            // Clone the COM ptrs so we don't hold a borrow of `self` across the cursor-overlay path
+            // (which needs &mut self to lazily create the overlay texture).
+            let dupl = match self.duplication.as_ref() {
+                Some(d) => d.clone(),
+                None => return Err(()),
+            };
+            unsafe {
+                let mut frame_info: DXGI_OUTDUPL_FRAME_INFO = zeroed();
+                let mut resource_ptr: *mut IDXGIResource = ptr::null_mut();
+                let hr = dupl.AcquireNextFrame(
+                    timeout_ms,
+                    &mut frame_info,
+                    &mut resource_ptr as *mut *mut IDXGIResource as *mut *mut _,
+                );
+                if hr == DXGI_ERROR_WAIT_TIMEOUT {
+                    return Ok(None);
                 }
-                // Overlay texture unavailable: fall through to the plain hold path (no cursor).
-            }
+                if hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL {
+                    self.duplication = None;
+                    self.staging = None;
+                    return Err(());
+                }
+                if hr < 0 || resource_ptr.is_null() {
+                    return Ok(None);
+                }
+                // Pointer-only update: the desktop image is unchanged, so encoding it would send a
+                // duplicate frame. Only worth capturing when we composite the cursor ourselves.
+                if skip_cursor_only(
+                    *frame_info.LastPresentTime.QuadPart(),
+                    draw_cursor,
+                    self.first_frame_pending,
+                ) {
+                    drop(ComPtr::from_raw(resource_ptr));
+                    dupl.ReleaseFrame();
+                    if timeout_ms == 0 {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                let resource = ComPtr::from_raw(resource_ptr);
+                let mut tex_ptr: *mut ID3D11Texture2D = ptr::null_mut();
+                let hr = resource.QueryInterface(
+                    &IID_ID3D11Texture2D,
+                    &mut tex_ptr as *mut *mut ID3D11Texture2D as *mut *mut winapi::ctypes::c_void,
+                );
+                if hr < 0 || tex_ptr.is_null() {
+                    dupl.ReleaseFrame();
+                    return Ok(None);
+                }
+                let tex = ComPtr::from_raw(tex_ptr);
+                // A frame is being delivered; later pointer-only updates may now be dropped.
+                self.first_frame_pending = false;
 
-            let raw = tex.as_raw() as *mut std::ffi::c_void;
-            // Hold the frame lease + texture alive until the next acquire (encoder reads from it).
-            self.acquired_tex = Some(tex);
-            self.outstanding = true;
-            Ok(Some(raw))
+                // Cursor-overlay path: copy the desktop into our owned GDI-compatible texture, draw the
+                // OS cursor onto it, and hand that to the encoder. Because we copy, we can release the
+                // DXGI frame immediately (no hold across the encode).
+                if draw_cursor {
+                    if let Some(owned) = self.ensure_cursor_tex() {
+                        if let Some(context) = self.context.as_ref() {
+                            context.CopyResource(owned.as_raw() as *mut _, tex.as_raw() as *mut _);
+                        }
+                        dupl.ReleaseFrame();
+                        self.draw_cursor_gdi(&owned);
+                        return Ok(Some(owned.as_raw() as *mut std::ffi::c_void));
+                    }
+                    // Overlay texture unavailable: fall through to the plain hold path (no cursor).
+                }
+
+                let raw = tex.as_raw() as *mut std::ffi::c_void;
+                // Hold the frame lease + texture alive until the next acquire (encoder reads from it).
+                self.acquired_tex = Some(tex);
+                self.outstanding = true;
+                return Ok(Some(raw));
+            }
         }
     }
 
@@ -411,23 +479,31 @@ impl DirectDxgiCapturer {
     /// Returns `Err` if access was lost (display mode reset / resolution change).
     /// Pass 0 for a non-blocking poll; a larger value sleeps in the GPU driver until a
     /// real update lands, which both lowers latency and idles the CPU on a static screen.
-    pub fn capture_frame(&mut self, buf: &mut Vec<u8>, timeout_ms: u32) -> Result<bool, ()> {
-        if self.duplication.is_none() {
-            if !self.init_dxgi() {
-                return Err(());
-            }
+    /// `composite_cursor` mirrors the recorder's cursor setting: when false, pointer-only
+    /// updates are skipped because they leave the desktop image identical.
+    pub fn capture_frame(
+        &mut self,
+        buf: &mut Vec<u8>,
+        timeout_ms: u32,
+        composite_cursor: bool,
+    ) -> Result<bool, ()> {
+        if self.duplication.is_none() && !self.reinit_dxgi() {
+            self.park_until_retry(timeout_ms);
+            return Err(());
         }
         // Release any frame held by the zero-copy path before acquiring on the CPU path (a mode
         // switch, e.g. zero-copy encoder failed to open). No-op in steady CPU-only use.
         self.release_outstanding();
 
-        let (dupl, _device, context, staging) = match (
+        // Cloned (AddRef'd), not borrowed, so the body can still touch `self` — e.g. to clear
+        // `first_frame_pending` once a frame is actually delivered.
+        let (dupl, context, staging) = match (
             self.duplication.as_ref(),
             self.device.as_ref(),
             self.context.as_ref(),
             self.staging.as_ref(),
         ) {
-            (Some(d), Some(dev), Some(ctx), Some(s)) => (d, dev, ctx, s),
+            (Some(d), Some(_), Some(ctx), Some(s)) => (d.clone(), ctx.clone(), s.clone()),
             _ => return Err(()),
         };
 
@@ -455,6 +531,21 @@ impl DirectDxgiCapturer {
             }
 
             if hr < 0 || resource_ptr.is_null() {
+                return Ok(false);
+            }
+
+            // Pointer-only update: desktop image unchanged, so copying and re-encoding it would
+            // send a duplicate frame. Skip unless we composite the cursor into the frame.
+            // ponytail: returns instead of re-blocking for the remaining budget (the borrows here
+            // don't survive a loop); the caller simply calls again, and an acquire+release per
+            // mouse event is orders of magnitude cheaper than a capture+encode per mouse event.
+            if skip_cursor_only(
+                *frame_info.LastPresentTime.QuadPart(),
+                composite_cursor,
+                self.first_frame_pending,
+            ) {
+                drop(ComPtr::from_raw(resource_ptr));
+                dupl.ReleaseFrame();
                 return Ok(false);
             }
 
@@ -509,6 +600,8 @@ impl DirectDxgiCapturer {
                 }
 
                 context.Unmap(staging.as_raw() as *mut _, 0);
+                // A frame is being delivered; later pointer-only updates may now be dropped.
+                self.first_frame_pending = false;
                 return Ok(true);
             }
 
@@ -517,9 +610,110 @@ impl DirectDxgiCapturer {
     }
 }
 
+/// Whether an acquired frame carries no desktop update (`last_present_time == 0`, i.e. the
+/// pointer moved but nothing was presented) and can therefore be dropped. Only safe to drop
+/// when we are not compositing the cursor into the frame ourselves.
+#[cfg(target_os = "windows")]
+fn skip_cursor_only(last_present_time: i64, composite_cursor: bool, first_frame: bool) -> bool {
+    last_present_time == 0 && !composite_cursor && !first_frame
+}
+
+/// Milliseconds left until `deadline`, saturating at 0. Feeds the next `AcquireNextFrame`
+/// so retrying after a dropped cursor-only frame never extends the caller's timeout budget.
+#[cfg(target_os = "windows")]
+fn remaining_ms(deadline: std::time::Instant, now: std::time::Instant) -> u32 {
+    deadline
+        .saturating_duration_since(now)
+        .as_millis()
+        .min(u32::MAX as u128) as u32
+}
+
+/// How long to sleep while waiting out the re-init backoff: the time left until the next
+/// attempt, never longer than the caller's own timeout (so a caller asking for a non-blocking
+/// poll still gets one).
+#[cfg(target_os = "windows")]
+fn park_duration(
+    last_attempt: Option<std::time::Instant>,
+    now: std::time::Instant,
+    timeout_ms: u32,
+) -> std::time::Duration {
+    let until_retry = last_attempt
+        .map(|t| INIT_RETRY_INTERVAL.saturating_sub(now.saturating_duration_since(t)))
+        .unwrap_or_default();
+    until_retry.min(std::time::Duration::from_millis(timeout_ms as u64))
+}
+
+/// Whether a DXGI re-initialisation attempt is due, given the previous attempt.
+#[cfg(target_os = "windows")]
+fn retry_due(last_attempt: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    match last_attempt {
+        None => true,
+        Some(t) => now.saturating_duration_since(t) >= INIT_RETRY_INTERVAL,
+    }
+}
+
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn cursor_only_frames_are_skipped_unless_compositing() {
+        // Pointer moved, nothing presented, we don't draw the cursor -> nothing to send.
+        assert!(skip_cursor_only(0, false, false));
+        // Same frame, but we composite the cursor: the image does change.
+        assert!(!skip_cursor_only(0, true, false));
+        // A real desktop update is never skipped.
+        assert!(!skip_cursor_only(1234, false, false));
+        assert!(!skip_cursor_only(1234, true, false));
+        // The first frame after (re)init is always delivered, even with no present reported:
+        // otherwise a stream starting on a motionless desktop would stay blank.
+        assert!(!skip_cursor_only(0, false, true));
+    }
+
+    #[test]
+    fn remaining_never_exceeds_budget_and_saturates() {
+        let now = Instant::now();
+        assert_eq!(remaining_ms(now + Duration::from_millis(100), now), 100);
+        // Past deadline -> 0, not a wrapped huge timeout (that would block the loop for days).
+        assert_eq!(remaining_ms(now, now + Duration::from_millis(50)), 0);
+    }
+
+    #[test]
+    fn backoff_park_waits_but_never_past_the_callers_timeout() {
+        let now = Instant::now();
+        // Attempt just made: wait out the rest of the interval, capped by the caller's timeout.
+        assert_eq!(
+            park_duration(Some(now), now, 1000),
+            INIT_RETRY_INTERVAL,
+            "should wait out the full backoff when the caller can afford it"
+        );
+        assert_eq!(
+            park_duration(Some(now), now, 100),
+            Duration::from_millis(100),
+            "must not sleep longer than the caller's own timeout"
+        );
+        // A non-blocking poll stays non-blocking.
+        assert_eq!(park_duration(Some(now), now, 0), Duration::ZERO);
+        // Nothing attempted yet (or the interval already elapsed): no reason to sleep.
+        assert_eq!(park_duration(None, now, 1000), Duration::ZERO);
+        assert_eq!(
+            park_duration(Some(now), now + INIT_RETRY_INTERVAL, 1000),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn reinit_is_rate_limited() {
+        let now = Instant::now();
+        // First ever attempt always runs.
+        assert!(retry_due(None, now));
+        // A second attempt immediately after is refused (this is the per-frame re-init storm).
+        assert!(!retry_due(Some(now), now));
+        assert!(!retry_due(Some(now), now + INIT_RETRY_INTERVAL / 2));
+        // Once the interval has elapsed, retry.
+        assert!(retry_due(Some(now), now + INIT_RETRY_INTERVAL));
+    }
 
     #[test]
     #[ignore]

@@ -11,6 +11,7 @@ pub struct CaptrsCapturable {
     id: u8,
     name: String,
     screen: RECT,
+    #[allow(dead_code)]
     virtual_screen: RECT,
 }
 
@@ -40,7 +41,8 @@ impl Capturable for CaptrsCapturable {
         )))
     }
     fn geometry(&self) -> Result<Geometry, Box<dyn Error>> {
-        let win_ctx = crate::capturable::win_ctx::WinCtx::new();
+        // Cached: this runs once per input event (see input/windows_input.rs).
+        let win_ctx = crate::capturable::win_ctx::WinCtx::cached();
         let outputs = win_ctx.get_outputs();
         let virtual_screen = win_ctx.get_union_rect();
         let screen = if let Some(desc) = outputs.get(self.id as usize) {
@@ -111,6 +113,16 @@ impl CaptrsRecorder {
             last_dims: None,
         }
     }
+
+    /// This output's desktop rectangle, from the cached display snapshot (see `WinCtx::cached`).
+    /// Runs per frame whenever cursor capture is on, so it must not enumerate DXGI itself.
+    fn screen_rect(&self) -> RECT {
+        crate::capturable::win_ctx::WinCtx::cached()
+            .get_outputs()
+            .get(self.id as usize)
+            .map(|desc| desc.DesktopCoordinates)
+            .unwrap_or(self.screen)
+    }
 }
 
 impl Recorder for CaptrsRecorder {
@@ -121,17 +133,11 @@ impl Recorder for CaptrsRecorder {
         let timeout_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
         // Event-driven path: DXGI duplication blocks up to timeout_ms for a real change.
         if let Some(ref mut direct) = self.direct {
-            match direct.capture_frame(&mut self.buf, timeout_ms) {
+            match direct.capture_frame(&mut self.buf, timeout_ms, self.capture_cursor) {
                 Ok(true) => {
                     let (w, h) = direct.geometry();
                     if self.capture_cursor {
-                        let win_ctx = crate::capturable::win_ctx::WinCtx::new();
-                        let screen = if let Some(desc) = win_ctx.get_outputs().get(self.id as usize)
-                        {
-                            desc.DesktopCoordinates
-                        } else {
-                            self.screen
-                        };
+                        let screen = self.screen_rect();
                         draw_windows_cursor(&mut self.buf, w, h, screen);
                     }
                     self.last_dims = Some((w, h));
@@ -188,17 +194,11 @@ impl Recorder for CaptrsRecorder {
         // Poll path (0 ms): resends the last frame when nothing changed. Only reached via the
         // fallback recorders now; the hot path uses `capture_changed`.
         if let Some(ref mut direct) = self.direct {
-            match direct.capture_frame(&mut self.buf, 0) {
+            match direct.capture_frame(&mut self.buf, 0, self.capture_cursor) {
                 Ok(true) => {
                     let (w, h) = direct.geometry();
                     if self.capture_cursor {
-                        let win_ctx = crate::capturable::win_ctx::WinCtx::new();
-                        let screen = if let Some(desc) = win_ctx.get_outputs().get(self.id as usize)
-                        {
-                            desc.DesktopCoordinates
-                        } else {
-                            self.screen
-                        };
+                        let screen = self.screen_rect();
                         draw_windows_cursor(&mut self.buf, w, h, screen);
                     }
                     self.last_dims = Some((w, h));
@@ -234,13 +234,7 @@ impl Recorder for CaptrsRecorder {
                         };
                         self.buf.copy_from_slice(src);
                         if self.capture_cursor {
-                            let win_ctx = crate::capturable::win_ctx::WinCtx::new();
-                            let screen =
-                                if let Some(desc) = win_ctx.get_outputs().get(self.id as usize) {
-                                    desc.DesktopCoordinates
-                                } else {
-                                    self.screen
-                                };
+                            let screen = self.screen_rect();
                             draw_windows_cursor(&mut self.buf, w, h, screen);
                         }
                         self.last_dims = Some((w, h));
