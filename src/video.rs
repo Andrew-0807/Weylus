@@ -322,6 +322,85 @@ mod nvenc_tests {
         enc.encoder_name()
     }
 
+    /// End-to-end check of the production zero-copy path: real capturer, its D3D11 device, real
+    /// encoder, real captured texture. The standalone spike harness (`d3d11_nvenc_spike`) fails
+    /// with EINVAL on this ffmpeg build, and this decides whether that matters — if zero-copy
+    /// does not engage in production, every frame pays a full CPU BGRA->NV12 conversion plus an
+    /// 8 MB memcpy, which is the largest remaining CPU cost in the pipeline.
+    #[test]
+    #[ignore]
+    fn zero_copy_d3d11_path_engages() {
+        use crate::capturable::direct_dxgi::DirectDxgiCapturer;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let mut cap = match DirectDxgiCapturer::new(0) {
+            Some(c) => c,
+            None => {
+                println!("SKIP: DXGI duplication unavailable on output 0");
+                return;
+            }
+        };
+        let (w, h) = cap.geometry();
+        let device = cap.device_ptr();
+        assert!(!device.is_null(), "capturer exposed no D3D11 device");
+
+        let bytes = Arc::new(AtomicUsize::new(0));
+        let sink = bytes.clone();
+        let opts = EncoderOptions {
+            try_vaapi: false,
+            try_nvenc: true,
+            try_videotoolbox: false,
+            try_mediafoundation: false,
+            usb_link: true,
+            hevc: false,
+        };
+        let mut enc = VideoEncoder::new(
+            w,
+            h,
+            w,
+            h,
+            move |d| {
+                sink.fetch_add(d.len(), Ordering::Relaxed);
+            },
+            opts,
+            device,
+        )
+        .expect("zero-copy encoder failed to open");
+
+        println!(
+            "zero-copy encoder: {} is_zero_copy={} {w}x{h}",
+            enc.encoder_name(),
+            enc.is_zero_copy()
+        );
+        assert!(
+            enc.is_zero_copy(),
+            "zero-copy did not engage; production falls back to the CPU convert+copy path"
+        );
+
+        // The first acquire after init always yields a frame (first_frame_pending), so this
+        // does not depend on something moving on screen while the test runs.
+        let mut encoded = 0;
+        for _ in 0..10 {
+            if let Ok(Some(tex)) = cap.capture_texture(200, false) {
+                enc.encode_d3d11(tex, 0);
+                encoded += 1;
+            }
+        }
+        println!(
+            "frames encoded: {encoded}, bytes out: {}",
+            bytes.load(Ordering::Relaxed)
+        );
+        assert!(
+            encoded > 0,
+            "no frame was captured within the timeout budget"
+        );
+        assert!(
+            bytes.load(Ordering::Relaxed) > 0,
+            "zero-copy encode produced no output bytes"
+        );
+    }
+
     #[test]
     #[ignore]
     fn nvenc_h264_engages() {
