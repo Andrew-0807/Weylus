@@ -19,8 +19,9 @@ use weylus::transport::watcher::{DeviceEvent, DeviceWatcher, WatcherConfig};
 /// Show + focus the on-demand control panel window.
 fn show_panel(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window("panel") {
-        let _ = w.unminimize();
         let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_skip_taskbar(false);
         let _ = w.set_focus();
     }
 }
@@ -81,6 +82,7 @@ fn main() {
             commands::get_quality,
             commands::set_quality,
             commands::set_virtual_display,
+            commands::get_virtual_display,
             commands::list_devices,
             commands::resolve_new_device,
             commands::get_web_port,
@@ -196,6 +198,8 @@ fn main() {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "panel" {
                     api.prevent_close();
+                    let _ = window.set_skip_taskbar(true);
+                    let _ = window.minimize();
                     let _ = window.hide();
                 }
             }
@@ -208,6 +212,9 @@ fn main() {
                     std::env::args().any(|arg| arg == "--minimized" || arg == "--tray");
                 if !forced_tray && !app_handle.state::<SharedState>().start_minimized() {
                     show_panel(app_handle);
+                } else if let Some(w) = app_handle.get_webview_window("panel") {
+                    let _ = w.set_skip_taskbar(true);
+                    let _ = w.minimize();
                 }
             }
             _ => {}

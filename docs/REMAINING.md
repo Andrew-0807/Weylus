@@ -29,14 +29,16 @@ This document unifies **all remaining tasks** across the codebase into a single 
 
 ---
 
-### 📌 Task 2: Auto-Resolution Mode Snapping Filter (Refinement to Auto-Resolution P2)
-* **Goal:** Prevent raw browser viewports (e.g. `2700×1907`) from polluting `C:\VirtualDisplayDriver\vdd_settings.xml` with non-standard display modes.
-* **Status:** Identified during P1+P2 auto-resolution verification ([`docs/archive/auto-resolution.md`](file:///G:/projects/Weylus/docs/archive/auto-resolution.md)).
-* **Files to Touch:**
-  - [`src/websocket.rs`](file:///G:/projects/Weylus/src/websocket.rs) / [`src/virtual_display/idd_ipc.rs`](file:///G:/projects/Weylus/src/virtual_display/idd_ipc.rs): Filter `ClientConfiguration` mode requests to snap to the nearest standard aspect ratio and clean resolution mode (e.g. 1920×1080, 2560×1440, 3200×1440, 3840×2160) before calling `ensure_resolution`.
-* **Acceptance Criteria:**
-  - Connecting with unusual browser window or device viewport sizes snaps to a clean resolution entry in `vdd_settings.xml`.
-  - Virtual display mode set succeeds without generating duplicate or odd fractional modes.
+### ✅ Task 2: Readable Virtual-Display Mode + Snapping Filter (DONE 2026-09-15, pending hardware test)
+* **Goal:** (a) stop raw viewports (e.g. `2700×1907`) polluting `vdd_settings.xml`; (b) make the desktop **readable on a small/old phone** (S5/S9 class), not just pixel-exact.
+* **Built:**
+  - `ts/lib.ts::readable_mode()` — the virtual-display mode is derived from the panel's **physical size** (`innerWidth/160` ≈ inches) at **320 px/inch**, floored at 1280 wide, capped at the panel's real pixels. 320 is calibrated on the 11" 3.2K tablet at native, so tablets are unchanged while phones shrink to a readable desktop.
+  - `#ui_size` "Desktop Size" selector (`www/templates/index.html`): Auto / Larger (1.5×) / Largest (2×) / Native pixels — the per-eyesight calibration knob, persisted in localStorage.
+  - `src/virtual_display/mod.rs::snap_mode()` — called inside `set_mode`, so **every** client (web, native Kotlin, CLI) gets dimensions snapped to multiples of 8 and clamped to 640…4096 × 480…2160. Unit-tested.
+  - `NativeStreamActivity.kt` — same physical-size rule via `densityDpi`; also lowers its encode/decode request.
+* **Expected modes:** S5 (1920×1080, 4.0" wide) → `1280×720`; S9 (2960×1440, 4.6") → ~`1472×712`; 11" tablet → unchanged native `3200×1440`.
+* **Aspect is not snapped to a mode table** (that would letterbox ultrawide panels); `Force 16:9` remains the explicit opt-in.
+* **Remaining:** confirm on real hardware that the phone-sized desktop is legible and `vdd_settings.xml` stays clean.
 
 ---
 

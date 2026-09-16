@@ -340,9 +340,8 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
             #[cfg(target_os = "windows")]
             if let (Some(w), Some(h)) = (config.native_width, config.native_height) {
                 if w > 0 && h > 0 {
+                    // set_mode snaps the request to a clean advertisable mode (snap_mode).
                     let hz = config.native_refresh.filter(|r| *r > 0).unwrap_or(60);
-                    let w = w - (w % 2);
-                    let h = h - (h % 2);
                     if let crate::virtual_display::VirtualDisplayResult::Error(e) =
                         crate::virtual_display::set_mode(w, h, hz)
                     {

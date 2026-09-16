@@ -26,7 +26,9 @@ and every command body is a stub. To wire it to the real core, the cleanest path
    - `get_profile` / `set_profile` → `profile::ProfileStore::load/save`.
    - `set_quality`   → `config.usb_link` + active device `Profile.video`.
    - `set_virtual_display` → `virtual_display::enable(&VirtualDisplayConfig)` /
-     `virtual_display::disable()` (`src/virtual_display/idd_ipc.rs`).
+     `virtual_display::disable()` (`src/virtual_display/idd_ipc.rs`); `get_virtual_display`
+     → `virtual_display::is_enabled()`. The off state persists in the Windows registry, so
+     the toggle reads it on mount instead of assuming off.
    - `list_devices`  → `adb::list_devices()` + `ProfileStore::exists(serial)`.
 
    The `Weylus` handle + `Config` are process-global state — hold them in

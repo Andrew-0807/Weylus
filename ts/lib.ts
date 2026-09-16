@@ -96,6 +96,29 @@ function frame_rate_scale_inv(x: number) {
 }
 
 
+// Desktop readability on small panels. The virtual display used to be set to the client's raw
+// pixel count, so a 5" phone got a 1080p Windows desktop at ~500 px/inch: sharp and unreadable.
+// A CSS px is ~1/160 inch on Android (it *is* a dp), so innerWidth/160 is the panel's physical
+// width, and the mode is picked from physical size instead of pixel count — same apparent text
+// size on a 5" phone and an 11" tablet, with no per-device configuration.
+// 320 px/inch is calibrated on the 11" 3.2K tablet running native (3200 px over ~10 in wide),
+// the mode already signed off on, so tablets keep the behaviour they have today.
+const UI_PX_PER_INCH = 320;
+// Below this Windows dialogs stop fitting, so a tiny panel gets a zoomable 1280-wide desktop
+// rather than an unusably cramped one.
+const MIN_DESKTOP_WIDTH = 1280;
+
+// Clamp a requested virtual-display mode to a physically readable size, keeping aspect.
+// `ui_scale` is the user's "Desktop Size" multiplier (1 = auto, 2 = twice as large UI);
+// 0 disables the clamp (raw panel pixels).
+function readable_mode(w: number, h: number, ui_scale: number): [number, number] {
+    if (!(ui_scale > 0) || w < 2 || h < 2)
+        return [w, h];
+    let inches = window.innerWidth / 160;
+    let target = Math.min(w, Math.max(MIN_DESKTOP_WIDTH, Math.round(inches * UI_PX_PER_INCH / ui_scale)));
+    return [target, Math.round(h * target / w)];
+}
+
 function calc_max_video_resolution(scale: number) {
     return [
         Math.round(scale * window.innerWidth * window.devicePixelRatio),
@@ -136,6 +159,7 @@ class Settings {
     range_min_pressure: HTMLInputElement;
     client_name_input: HTMLInputElement;
     debug_position_select: HTMLSelectElement;
+    ui_size_select: HTMLSelectElement;
     check_aggressive_seek: HTMLInputElement;
     custom_input_areas: CustomInputAreas;
     settings: HTMLElement;
@@ -153,6 +177,7 @@ class Settings {
         this.range_min_pressure = document.getElementById("min_pressure") as HTMLInputElement;
         this.client_name_input = document.getElementById("client_name") as HTMLInputElement;
         this.debug_position_select = document.getElementById("debug_position") as HTMLSelectElement;
+        this.ui_size_select = document.getElementById("ui_size") as HTMLSelectElement;
         this.frame_rate_input.oninput = () => {
             this.frame_rate_output.value = Math.round(frame_rate_scale(this.frame_rate_input.valueAsNumber)).toString();
         }
@@ -309,6 +334,22 @@ class Settings {
             this.toggle_energysaving((e.target as HTMLInputElement).checked);
         };
 
+        this.checks.get("battery_saver").onchange = () => {
+            this.save_settings();
+            this.send_server_config();
+        };
+
+        // Hook for the Android shell (PerfMode.kt): the OS battery saver drives the same toggle,
+        // so the user flips one system switch instead of digging into this panel. No-op in a
+        // plain browser — nothing calls it there.
+        (window as any).weylus_set_battery_saver = (on: boolean) => {
+            let chk = this.checks.get("battery_saver");
+            if (!chk || chk.checked === on) return;
+            chk.checked = on;
+            this.save_settings();
+            this.send_server_config();
+        };
+
         this.checks.get("enable_custom_input_areas").onchange = () => {
             this.save_settings();
         };
@@ -334,6 +375,8 @@ class Settings {
         if (restore_chk)
             restore_chk.onchange = upd_server_config;
         this.scale_video_input.onchange = upd_server_config;
+        if (this.ui_size_select)
+            this.ui_size_select.onchange = upd_server_config;
         this.client_name_input.onchange = upd_server_config;
         this.frame_rate_input.onchange = upd_server_config;
 
@@ -341,6 +384,13 @@ class Settings {
             this.webSocket.send('"ChooseCustomInputAreas"');
         };
         this.capturable_select.onchange = () => this.send_server_config();
+    }
+
+    // "Desktop Size": 1 = auto (readable default), 1.5/2 = progressively larger Windows UI,
+    // 0 = raw panel pixels (no clamp).
+    ui_scale(): number {
+        let v = this.ui_size_select ? Number(this.ui_size_select.value) : 1;
+        return isNaN(v) ? 1 : v;
     }
 
     adaptive_enabled(): boolean {
@@ -367,9 +417,18 @@ class Settings {
         }
         // PC-managed: the desktop Profile's absolute resolution wins over the local scale slider.
         if (pc_managed) { w = forced_w; h = forced_h; }
+        // Battery Saver: quarter the pixels and cap the encode rate. Overrides the PC-managed
+        // resolution too — the device, not the host, knows it is thermally/power limited.
+        let battery_saver = this.checks.get("battery_saver")?.checked ?? false;
+        if (battery_saver) {
+            w = Math.max(2, Math.round(w / 2));
+            h = Math.max(2, Math.round(h / 2));
+        }
         // Native mode for the virtual display (P2): the requested resolution BEFORE adaptive
         // shrink, so the Windows monitor stays at native even while "budget" mode trims the encode.
-        let native_w = w, native_h = h;
+        // Clamped to a physically readable size unless the PC drives the session (?w/?h is an
+        // explicit operator choice, and the knob to test a specific mode by hand).
+        let [native_w, native_h] = readable_mode(w, h, pc_managed ? 0 : this.ui_scale());
         // Adaptive quality: shrink the requested resolution when the link can't keep up.
         // adaptive_factor is driven by evaluate_adaptive() from measured buffer lag / fps.
         if (this.adaptive_enabled() && adaptive_factor < 1) {
@@ -385,7 +444,9 @@ class Settings {
         config["native_width"] = native_w;
         config["native_height"] = native_h;
         config["native_refresh"] = Math.max(1, Math.round(frame_rate_scale(this.frame_rate_input.valueAsNumber)));
-        config["frame_rate"] = frame_rate_scale(this.frame_rate_input.valueAsNumber);
+        let frame_rate = frame_rate_scale(this.frame_rate_input.valueAsNumber);
+        if (battery_saver) frame_rate = Math.min(frame_rate, 30);
+        config["frame_rate"] = frame_rate;
         if (this.client_name_input.value)
             config["client_name"] = this.client_name_input.value;
         if (usb_link)
@@ -405,6 +466,8 @@ class Settings {
         settings["min_pressure"] = this.range_min_pressure.value;
         settings["custom_input_areas"] = this.custom_input_areas;
         settings["client_name"] = this.client_name_input.value;
+        if (this.ui_size_select)
+            settings["ui_size"] = this.ui_size_select.value;
         if (this.debug_position_select)
             settings["debug_position"] = this.debug_position_select.value;
         localStorage.setItem("settings", JSON.stringify(settings));
@@ -464,6 +527,9 @@ class Settings {
             if (this.checks.get("energysaving").checked) {
                 this.toggle_energysaving(true);
             }
+
+            if (this.ui_size_select && settings["ui_size"])
+                this.ui_size_select.value = settings["ui_size"];
 
             let debug_pos = settings["debug_position"] || "top-right";
             if (this.debug_position_select)

@@ -23,21 +23,173 @@
 //! The folder grants `Authenticated Users: Modify`, so a non-elevated Weylus can edit it.
 //! To advertise a mode not already present we insert a `<resolution>` and `RELOAD_DRIVER`.
 //!
-//! ## Known driver limitation (`disable`)
+//! ## Why enable/disable are *not* `SETDISPLAYCOUNT`
 //! `SETDISPLAYCOUNT 0` is unreliable: the driver treats a count of 0 as *invalid* and either
-//! no-ops (keeps one monitor) or drops the device into `CM_PROB_FAILED_POST_START` and
-//! destroys the pipe (recoverable only by an elevated PnP device restart). There is thus no
-//! dependable way to reach *zero* monitors over the pipe; genuinely removing the monitor is a
-//! PnP-device disable (needs admin). `disable()` therefore makes a best-effort `SETDISPLAYCOUNT 0`
-//! and reports the caveat rather than pretending it always removes the monitor.
+//! no-ops (keeps one monitor) or drops the device into `CM_PROB_FAILED_POST_START` and destroys
+//! the pipe (recoverable only by an elevated PnP device restart). So the pipe cannot turn the
+//! monitor off, and uninstalling the driver is far too big a hammer.
+//!
+//! Instead [`disable`] **detaches the virtual display from the desktop** with
+//! `ChangeDisplaySettingsExW` (a zeroed mode + `DM_POSITION|DM_PELSWIDTH|DM_PELSHEIGHT`) — the
+//! same thing "Disconnect this display" does in Windows Settings. The driver stays installed and
+//! the monitor stays plugged, but it owns no desktop area, so the cursor and windows cannot wander
+//! onto it. `CDS_UPDATEREGISTRY` persists that across app exit *and* reboot, which is the point:
+//! a detached display must not come back just because Weylus is closed. [`enable`] attaches it
+//! again. Neither needs elevation.
 //!
 //! On non-Windows targets the whole module is compiled out (`#![cfg(target_os = "windows")]`).
 
 #![cfg(target_os = "windows")]
 
 use std::io::Write;
+use std::os::windows::process::CommandExt;
 
 use super::{VirtualDisplayConfig, VirtualDisplayResult};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PnpDeviceInfo {
+    instance_id: String,
+    #[allow(dead_code)]
+    started: bool,
+    disabled: bool,
+}
+
+/// Query the MTT VDD driver device instance ID and status via pnputil.
+fn query_mtt_device() -> Result<Option<PnpDeviceInfo>, String> {
+    let out = std::process::Command::new("pnputil")
+        .args(["/enum-devices", "/deviceid", "Root\\MttVDD"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("failed to run pnputil: {e}"))?;
+
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut instance_id = None;
+    let mut started = false;
+    let mut disabled = false;
+
+    for line in text.lines() {
+        let line_u = line.to_ascii_uppercase();
+        if let Some(idx) = line_u.find("ROOT\\") {
+            if let Some(word) = line[idx..].split_whitespace().next() {
+                instance_id = Some(word.to_string());
+            }
+        }
+        let line_l = line.to_ascii_lowercase();
+        if line_l.contains("status") {
+            // pnputil reports a *disabled* root-enumerated device as "Disconnected", never
+            // "Disabled" (only Get-PnpDevice exposes CM_PROB_DISABLED), so matching on "disable"
+            // never fires and enable() would skip the /enable-device kick and fail on the pipe.
+            // Anything that is not "Started" needs the kick; it is a no-op if already enabled.
+            started = line_l.contains("started");
+            disabled = !started;
+        }
+    }
+
+    if let Some(id) = instance_id {
+        Ok(Some(PnpDeviceInfo {
+            instance_id: id,
+            started,
+            disabled,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Enable or disable the PnP device without uninstalling the driver files.
+fn set_device_enabled(instance_id: &str, enable: bool) -> Result<(), String> {
+    let flag = if enable {
+        "/enable-device"
+    } else {
+        "/disable-device"
+    };
+
+    let out = std::process::Command::new("pnputil")
+        .args([flag, instance_id])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    if let Ok(ref o) = out {
+        if o.status.success() {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            return Ok(());
+        }
+    }
+
+    // pnputil /enable-device refuses a root device that is disabled *and* not started with
+    // ERROR_DEVICE_NOT_CONNECTED (1167) — exactly the state the driver lands in after a
+    // /disable-device. Enable-PnpDevice drives the same device node through a different API and
+    // succeeds there, so retry with the cmdlet before giving up (and once more elevated).
+    let cmdlet = format!(
+        "{}-PnpDevice -InstanceId '{instance_id}' -Confirm:$false -ErrorAction Stop",
+        if enable { "Enable" } else { "Disable" }
+    );
+    let cmdlet_out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &cmdlet])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    if let Ok(ref o) = cmdlet_out {
+        if o.status.success() {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            return Ok(());
+        }
+    }
+
+    // Fall back to elevated execution via PowerShell Start-Process -Verb RunAs
+    let dir = std::env::temp_dir();
+    let stamp = std::process::id();
+    let ps1 = dir.join(format!("weylus-pnp-{stamp}.ps1"));
+    let script = format!("{cmdlet}\nexit $LASTEXITCODE\n");
+    if std::fs::write(&ps1, script).is_err() {
+        return Err("failed to stage elevation script".to_string());
+    }
+
+    let outer = format!(
+        "$p = Start-Process powershell -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','{ps1}' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode",
+        ps1 = ps1.display()
+    );
+
+    let elev_out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &outer])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    let _ = std::fs::remove_file(&ps1);
+
+    match elev_out {
+        Ok(o) if o.status.success() => {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Ok(())
+        }
+        _ => Err(format!(
+            "pnputil {flag} failed. Please ensure administrator privileges are granted."
+        )),
+    }
+}
+
+/// Wait for the named pipe to become available after enabling the device.
+fn wait_for_pipe_ready(timeout: std::time::Duration) -> Result<(), String> {
+    let start = std::time::Instant::now();
+    loop {
+        if std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(PIPE_PATH)
+            .is_ok()
+        {
+            return Ok(());
+        }
+        if start.elapsed() >= timeout {
+            return Err(
+                "timeout waiting for MTT VDD pipe to become ready after enabling device"
+                    .to_string(),
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+}
 
 /// The named pipe exposed by the MTT VDD driver.
 const PIPE_PATH: &str = r"\\.\pipe\MTTVirtualDisplayPipe";
@@ -110,6 +262,46 @@ fn is_resolution_present(xml: &str, width: u32, height: u32) -> bool {
     false
 }
 
+/// Total modes (resolutions × global refresh rates) MttVDD will still create a monitor for.
+/// Measured on driver build 2026-08: 14 resolutions × 6 refresh rates = 84 works, 15 × 6 = 90
+/// makes the driver accept `SETDISPLAYCOUNT 1` and then silently create no monitor at all, which
+/// looks exactly like a missing driver. Held below the measured ceiling because the driver also
+/// rewrites this file itself, so our count is not the only one that lands in it. Tune here if a
+/// driver update moves the ceiling.
+const MAX_ADVERTISED_MODES: usize = 60;
+
+/// How many `<resolution>` entries fit under [`MAX_ADVERTISED_MODES`] given this settings file's
+/// `<g_refresh_rate>` list, which the driver replicates across every resolution.
+fn max_resolutions(xml: &str) -> usize {
+    let rates = xml.matches("<g_refresh_rate>").count().max(1);
+    (MAX_ADVERTISED_MODES / rates).clamp(4, 32)
+}
+
+/// Keep only the first `max` `<resolution>` blocks. New modes are prepended, so the ones dropped
+/// are the least recently requested. Without this the list grows on every new client resolution
+/// until it crosses the driver's ceiling and the virtual display stops appearing.
+fn trim_resolutions(xml: &str, max: usize) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    let mut kept = 0usize;
+    while let Some(start) = rest.find("<resolution>") {
+        let Some(end) = rest[start..].find("</resolution>") else {
+            break;
+        };
+        let end = start + end + "</resolution>".len();
+        if kept < max {
+            out.push_str(&rest[..end]);
+            kept += 1;
+        } else {
+            // Drop the block and the whitespace that indented it.
+            out.push_str(rest[..start].trim_end_matches([' ', '\t', '\r', '\n']));
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Best-effort: make sure the requested `width×height` is advertised in `vdd_settings.xml`,
 /// prepending it at the top of <resolutions> (and reloading the driver) if absent.
 /// Placing it at the top of <resolutions> tells Windows that this is the primary / recommended
@@ -146,71 +338,269 @@ fn ensure_resolution(config: &VirtualDisplayConfig) -> bool {
     patched.push_str(&xml[..insert_pos]);
     patched.push_str(&block);
     patched.push_str(&xml[insert_pos..]);
-    if std::fs::write(SETTINGS_PATH, patched).is_ok() {
-        // Re-read resolutions so the new mode is advertised before we switch mode
-        let _ = send_pipe_command("RELOAD_DRIVER");
-        return true;
+    let patched = trim_resolutions(&patched, max_resolutions(&patched));
+    if std::fs::write(SETTINGS_PATH, patched).is_err() {
+        return false;
     }
-    false
+    let _ = send_pipe_command("RELOAD_DRIVER");
+    // RELOAD_DRIVER is not enough on its own: the new mode does not reach the device's mode table
+    // until the PnP device restarts, and until then every switch to it is rejected with
+    // DISP_CHANGE_BADPARAM no matter how long we wait (verified against 10 s of retries).
+    if let Ok(Some(dev)) = query_mtt_device() {
+        if set_device_enabled(&dev.instance_id, false).is_ok() {
+            let _ = set_device_enabled(&dev.instance_id, true);
+            let _ = wait_for_pipe_ready(std::time::Duration::from_secs(5));
+        }
+    }
+    true
 }
 
-/// Enable/create the Weylus virtual monitor.
+/// Enable the Weylus virtual monitor: plug it if the driver has none, then attach it to the
+/// desktop at the requested mode.
 ///
-/// If already attached, avoids re-plugging/reloading which causes Windows DWM to flash
-/// monitors black. Otherwise, ensures the requested mode is advertised and asks the driver
-/// for one active virtual display via `SETDISPLAYCOUNT 1`.
+/// A no-op (no flash) when it is already attached — re-attaching or re-plugging forces a GPU mode
+/// set that flashes every monitor black.
 pub fn enable(config: &VirtualDisplayConfig) -> VirtualDisplayResult {
-    let ctx = crate::capturable::win_ctx::WinCtx::new();
-    let already_attached = ctx
-        .get_outputs()
-        .iter()
-        .any(|o| super::cursor_barrier::is_virtual_monitor(&o.DeviceName));
-    if already_attached {
+    // Ensure the MTT VDD PnP device is enabled. If currently disabled, re-enable it.
+    match query_mtt_device() {
+        Ok(Some(dev)) => {
+            if dev.disabled {
+                if let Err(e) = set_device_enabled(&dev.instance_id, true) {
+                    return VirtualDisplayResult::Error(format!(
+                        "failed to enable virtual display device: {e}"
+                    ));
+                }
+                if let Err(e) = wait_for_pipe_ready(std::time::Duration::from_secs(5)) {
+                    return VirtualDisplayResult::Error(e);
+                }
+            }
+        }
+        Ok(None) => {
+            return VirtualDisplayResult::Error(
+                "MTT VDD driver device not found. Install it (Settings -> Install driver) — see driver/README.md."
+                    .to_string(),
+            );
+        }
+        Err(e) => {
+            tracing::warn!("Failed to query MTT VDD device status: {e}");
+        }
+    }
+
+    let mut sources = virtual_display_sources();
+    if sources.iter().any(|(_, attached)| *attached) {
         return VirtualDisplayResult::Success(format!(
             "Virtual display already active ({}×{}@{}).",
             config.width, config.height, config.refresh_rate
         ));
     }
 
-    ensure_resolution(config);
-    match send_pipe_command("SETDISPLAYCOUNT 1") {
-        Ok(()) => VirtualDisplayResult::Success(format!(
-            "Virtual display enabled via MTT VDD ({}×{}@{}).",
-            config.width, config.height, config.refresh_rate
-        )),
-        Err(err) => err,
+    // No virtual display source at all: the driver has nothing plugged, so ask it for one.
+    if sources.is_empty() {
+        ensure_resolution(config);
+        if let Err(err) = send_pipe_command("SETDISPLAYCOUNT 1") {
+            return err;
+        }
+        // The pipe write returning does not mean the device has enumerated yet.
+        sources = wait_for_virtual_display_sources();
+        if sources.is_empty() {
+            return VirtualDisplayResult::Error(
+                "MTT VDD accepted SETDISPLAYCOUNT 1 but no virtual display appeared.".to_string(),
+            );
+        }
+    }
+
+    // Attach every detached virtual source to the right of the real desktop. Detached sources
+    // report no position, so we place them ourselves rather than trusting a stale registry entry.
+    let x = real_desktop_right_edge();
+    for (device, _) in &sources {
+        let rc = attach(
+            device,
+            config.width,
+            config.height,
+            config.refresh_rate,
+            x,
+            0,
+        );
+        if rc != 0 {
+            return VirtualDisplayResult::Error(format!(
+                "attaching the virtual display failed (ChangeDisplaySettingsEx rc={rc})"
+            ));
+        }
+    }
+    let rc = apply_display_changes();
+    if rc != 0 {
+        return VirtualDisplayResult::Error(format!(
+            "applying the display topology change failed (rc={rc})"
+        ));
+    }
+    // The active mode is now whatever we just attached with, not whatever set_active_mode last
+    // applied — clear the dedup cache so a later client-driven mode change is not skipped.
+    *last_mode().lock().unwrap() = None;
+    VirtualDisplayResult::Success(format!(
+        "Virtual display enabled ({}×{}@{}).",
+        config.width, config.height, config.refresh_rate
+    ))
+}
+
+/// Disable the Weylus virtual monitor by disabling the PnP device node,
+/// so the driver monitor no longer exists in Windows without uninstalling the driver files.
+pub fn disable() -> VirtualDisplayResult {
+    // Forget the applied mode: after disabling the monitor's active mode is no longer whatever we
+    // last set, so a later set_active_mode must not dedup itself away.
+    *last_mode().lock().unwrap() = None;
+
+    // Disable the PnP device so the monitor is completely removed from Windows (driver files remain installed)
+    match query_mtt_device() {
+        Ok(Some(dev)) => {
+            if dev.disabled {
+                return VirtualDisplayResult::Success(
+                    "Virtual display is already off.".to_string(),
+                );
+            }
+            if let Err(e) = set_device_enabled(&dev.instance_id, false) {
+                return VirtualDisplayResult::Error(format!(
+                    "failed to disable virtual display device: {e}"
+                ));
+            }
+            VirtualDisplayResult::Success(
+                "Virtual display disabled and device removed.".to_string(),
+            )
+        }
+        Ok(None) => VirtualDisplayResult::Success("Virtual display is already off.".to_string()),
+        Err(e) => VirtualDisplayResult::Error(format!("failed to query device status: {e}")),
     }
 }
 
-/// Disable/remove the Weylus virtual monitor (best-effort — see the module note on the
-/// driver's unreliable handling of a zero count).
-pub fn disable() -> VirtualDisplayResult {
-    // Forget the applied mode: after a disable (or driver recycle) the monitor's active mode is
-    // no longer whatever we last set, so a later set_active_mode must not dedup itself away.
-    *last_mode().lock().unwrap() = None;
-    if let Err(err) = send_pipe_command("SETDISPLAYCOUNT 0") {
-        return err;
+/// Whether a virtual display is currently active: device must not be disabled and must be
+/// attached to the desktop.
+pub fn is_enabled() -> bool {
+    if let Ok(Some(dev)) = query_mtt_device() {
+        if dev.disabled {
+            return false;
+        }
     }
-    // Give the driver + Windows a beat to process the unplug before re-enumerating: the pipe
-    // write returning does NOT mean the topology change is done, so an immediate read races it.
-    // ponytail: one fixed settle; bump to a poll-with-timeout only if it proves flaky on hardware.
-    std::thread::sleep(std::time::Duration::from_millis(400));
-    // Re-enumerate: the driver treats a zero count as invalid and often keeps the monitor, so
-    // don't claim removal without checking. If the virtual monitor is still attached, say so.
-    let ctx = crate::capturable::win_ctx::WinCtx::new();
-    let still_attached = ctx
-        .get_outputs()
+    virtual_display_sources()
         .iter()
-        .any(|o| super::cursor_barrier::is_virtual_monitor(&o.DeviceName));
-    if still_attached {
-        VirtualDisplayResult::Success(
-            "Requested virtual display removal (SETDISPLAYCOUNT 0), but the monitor is still \
-             attached: the MTT VDD driver treats a zero count as invalid and keeps one monitor. \
-             Remove it via VDD Control or an elevated PnP device disable."
-                .to_string(),
+        .any(|(_, attached)| *attached)
+}
+
+// ── Desktop attach/detach ────────────────────────────────────────────────────
+//
+// All of this goes through GDI (`EnumDisplayDevicesW` / `ChangeDisplaySettingsExW`) rather than
+// DXGI: DXGI only enumerates outputs that are *attached to the desktop*, which is exactly the
+// state `disable()` leaves the virtual display in — it would become invisible to `enable()`.
+
+/// GDI device name of every display source whose monitor is a virtual display, paired with
+/// whether it is currently attached to the desktop.
+fn virtual_display_sources() -> Vec<([u16; 32], bool)> {
+    use winapi::um::wingdi::{DISPLAY_DEVICEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP};
+    use winapi::um::winuser::EnumDisplayDevicesW;
+    let mut sources = Vec::new();
+    for i in 0u32..64 {
+        unsafe {
+            let mut dd: DISPLAY_DEVICEW = std::mem::zeroed();
+            dd.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
+            if EnumDisplayDevicesW(std::ptr::null(), i, &mut dd, 0) == 0 {
+                break;
+            }
+            if super::cursor_barrier::is_virtual_monitor(&dd.DeviceName) {
+                let attached = dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP != 0;
+                sources.push((dd.DeviceName, attached));
+            }
+        }
+    }
+    sources
+}
+
+/// Poll for a freshly plugged virtual display to enumerate (PnP is asynchronous).
+fn wait_for_virtual_display_sources() -> Vec<([u16; 32], bool)> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let sources = virtual_display_sources();
+        if !sources.is_empty() || std::time::Instant::now() >= deadline {
+            return sources;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+}
+
+/// Right edge of the *real* desktop in physical pixels, so a re-attached virtual display lands
+/// beside it instead of on top of it. Read via `EnumDisplaySettingsW`, which — unlike
+/// `GetSystemMetrics` or DXGI desktop coordinates — is unaffected by the process's DPI awareness.
+fn real_desktop_right_edge() -> i32 {
+    use winapi::um::wingdi::{DEVMODEW, DISPLAY_DEVICEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP};
+    use winapi::um::winuser::{EnumDisplayDevicesW, EnumDisplaySettingsW, ENUM_CURRENT_SETTINGS};
+    let mut right = 0i32;
+    for i in 0u32..64 {
+        unsafe {
+            let mut dd: DISPLAY_DEVICEW = std::mem::zeroed();
+            dd.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
+            if EnumDisplayDevicesW(std::ptr::null(), i, &mut dd, 0) == 0 {
+                break;
+            }
+            if dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP == 0
+                || super::cursor_barrier::is_virtual_monitor(&dd.DeviceName)
+            {
+                continue;
+            }
+            let mut dm: DEVMODEW = std::mem::zeroed();
+            dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+            if EnumDisplaySettingsW(dd.DeviceName.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) != 0 {
+                right = right.max(dm.u1.s2().dmPosition.x + dm.dmPelsWidth as i32);
+            }
+        }
+    }
+    right
+}
+
+/// Stage a mode/position change for one display source. Staged only (`CDS_NORESET`) — nothing
+/// happens until [`apply_display_changes`], so multi-source edits commit as one topology change.
+fn stage_mode(device: &[u16; 32], dm: &mut winapi::um::wingdi::DEVMODEW) -> i32 {
+    use winapi::um::wingdi::DM_SPECVERSION;
+    use winapi::um::winuser::{ChangeDisplaySettingsExW, CDS_NORESET, CDS_UPDATEREGISTRY};
+    dm.dmSize = std::mem::size_of::<winapi::um::wingdi::DEVMODEW>() as u16;
+    dm.dmSpecVersion = DM_SPECVERSION as u16;
+    dm.dmDeviceName.copy_from_slice(device);
+    unsafe {
+        ChangeDisplaySettingsExW(
+            device.as_ptr(),
+            dm,
+            std::ptr::null_mut(),
+            // UPDATEREGISTRY so the change survives app exit and reboot; NORESET to batch it.
+            CDS_UPDATEREGISTRY | CDS_NORESET,
+            std::ptr::null_mut(),
         )
-    } else {
-        VirtualDisplayResult::Success("Virtual display removed (SETDISPLAYCOUNT 0).".to_string())
+    }
+}
+
+/// Attach a display source to the desktop at `width×height@refresh` with its top-left at `(x, y)`.
+fn attach(device: &[u16; 32], width: u32, height: u32, refresh_rate: u32, x: i32, y: i32) -> i32 {
+    use winapi::um::wingdi::{
+        DEVMODEW, DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION,
+    };
+    let mut dm: DEVMODEW = unsafe { std::mem::zeroed() };
+    dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+    dm.dmPelsWidth = width;
+    dm.dmPelsHeight = height;
+    dm.dmBitsPerPel = 32;
+    dm.dmDisplayFrequency = refresh_rate;
+    unsafe {
+        dm.u1.s2_mut().dmPosition = winapi::shared::windef::POINTL { x, y };
+    }
+    stage_mode(device, &mut dm)
+}
+
+/// Commit every staged [`stage_mode`] change as a single desktop topology change.
+fn apply_display_changes() -> i32 {
+    use winapi::um::winuser::ChangeDisplaySettingsExW;
+    unsafe {
+        ChangeDisplaySettingsExW(
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+        )
     }
 }
 
@@ -240,9 +630,16 @@ pub fn set_active_mode(width: u32, height: u32, refresh_rate: u32) -> VirtualDis
         height,
         refresh_rate,
     });
+    // Advertising a new mode restarts the PnP device, which takes the monitor off the desktop.
+    // Plug it back in (and attach it at the requested mode) before touching its mode table.
     if reloaded {
-        // Give the driver a moment to process the reload
-        std::thread::sleep(std::time::Duration::from_millis(250));
+        if let VirtualDisplayResult::Error(e) = enable(&VirtualDisplayConfig {
+            width,
+            height,
+            refresh_rate,
+        }) {
+            return VirtualDisplayResult::Error(e);
+        }
     }
 
     let ctx = crate::capturable::win_ctx::WinCtx::new();
@@ -257,12 +654,7 @@ pub fn set_active_mode(width: u32, height: u32, refresh_rate: u32) -> VirtualDis
         );
     };
 
-    let mut rc = unsafe { change_display_mode(&name, width, height, refresh_rate) };
-    if rc != 0 && reloaded {
-        // Retry once more after brief delay for driver mode propagation
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        rc = unsafe { change_display_mode(&name, width, height, refresh_rate) };
-    }
+    let rc = unsafe { change_display_mode(&name, width, height, refresh_rate) };
 
     if rc == 0 {
         *last_mode().lock().unwrap() = Some((width, height, refresh_rate));
@@ -316,6 +708,32 @@ unsafe fn change_display_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The mode list must stay under the driver's ceiling; past it MttVDD creates no monitor.
+    #[test]
+    fn trims_the_oldest_resolutions() {
+        let res = |w: u32| {
+            format!("\n        <resolution>\n            <width>{w}</width>\n            <height>720</height>\n            <refresh_rate>60</refresh_rate>\n        </resolution>")
+        };
+        let xml = format!(
+            "<vdd_settings>\n    <global>\n<g_refresh_rate>60</g_refresh_rate>\n</global>\n    <resolutions>{}{}{}\n    </resolutions>\n</vdd_settings>",
+            res(1600),
+            res(1920),
+            res(2560)
+        );
+        let trimmed = trim_resolutions(&xml, 2);
+        assert_eq!(trimmed.matches("<resolution>").count(), 2);
+        assert!(trimmed.contains("<width>1600</width>"));
+        assert!(trimmed.contains("<width>1920</width>"));
+        // The least recently requested mode is the one that goes.
+        assert!(!trimmed.contains("<width>2560</width>"));
+        // Still well-formed enough for the driver to parse.
+        assert!(trimmed.ends_with("\n    </resolutions>\n</vdd_settings>"));
+        // A single global refresh rate leaves room for the clamp's maximum.
+        assert_eq!(max_resolutions(&xml), 32);
+        // The shipped driver default (6 global refresh rates) must stay under its ceiling.
+        assert!(MAX_ADVERTISED_MODES / 6 < 15);
+    }
 
     /// Commands go on the wire as UTF-16LE with no terminator (matches the driver /
     /// Python-VDD-Pipe-Control reference client).

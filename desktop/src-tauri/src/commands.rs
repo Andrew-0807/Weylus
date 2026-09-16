@@ -92,6 +92,7 @@ struct Inner {
 
 impl AppState {
     /// The web port the server binds / the watcher reverse-tunnels.
+    #[allow(dead_code)]
     pub fn web_port(&self) -> u16 {
         self.web_port_atomic.load(Ordering::Relaxed)
     }
@@ -316,6 +317,13 @@ pub fn set_virtual_display(enabled: bool) -> Result<String, String> {
         Error(msg) => Err(msg),
         UnsupportedPlatform => Err("Virtual display is not supported on this platform.".into()),
     }
+}
+
+/// Real current state of the virtual monitor, for the settings toggle. Read from the OS, not from
+/// anything we remember: a `disable()` persists across app restarts and reboots.
+#[tauri::command]
+pub fn get_virtual_display() -> bool {
+    virtual_display::is_enabled()
 }
 
 // ── Device detection ─────────────────────────────────────────────────────────

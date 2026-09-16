@@ -135,6 +135,14 @@
                 </label>
 
                 <label class="toggle-row">
+                    <span class="toggle-row__label">Battery Saver<span class="toggle-row__sub">Half resolution, 30 fps</span></span>
+                    <span class="toggle">
+                        <input type="checkbox" id="battery_saver" />
+                        <span class="toggle__track"><span class="toggle__thumb"></span></span>
+                    </span>
+                </label>
+
+                <label class="toggle-row">
                     <span class="toggle-row__label">Stretch to Fill</span>
                     <span class="toggle">
                         <input type="checkbox" id="stretch" checked />
@@ -183,6 +191,21 @@
                         <span class="toggle__track"><span class="toggle__thumb"></span></span>
                     </span>
                 </label>
+
+                <!-- Desktop Size: the virtual display mode is picked from the panel's physical size,
+                     so a small phone gets a readable desktop instead of a shrunken native one.
+                     This selector is the calibration knob for eyesight / viewing distance. -->
+                <div class="field-group field-group--col server-owned">
+                    <label class="field-label" for="ui_size">Desktop Size</label>
+                    <div class="select-wrap">
+                        <select id="ui_size">
+                            <option value="1" selected>Auto (readable)</option>
+                            <option value="1.5">Larger UI</option>
+                            <option value="2">Largest UI</option>
+                            <option value="0">Native pixels</option>
+                        </select>
+                    </div>
+                </div>
 
                 <!-- Resolution & frame rate auto-detect from the device (native res + panel refresh).
                      The sliders remain here as a manual override for weak links / debugging.

@@ -28,6 +28,7 @@ import android.widget.TextView
 class MainActivity : Activity() {
 
     private lateinit var webView: WebView
+    private var powerSaveReceiver: android.content.BroadcastReceiver? = null
     private var connectingOverlay: View? = null
     private var connectingStatus: TextView? = null
     private var currentUrl: String = ""
@@ -56,7 +57,10 @@ class MainActivity : Activity() {
         setContentView(root)
 
         setupWindowFlags()
-        setupPerformanceMode()
+        PerfMode.apply(this)
+        // Battery saver is toggled from the shade, which never resumes us — watch the broadcast
+        // and push the new state into the web client so the stream drops too, not just the panel.
+        powerSaveReceiver = PerfMode.watchPowerSave(this) { saving -> pushBatterySaver(saving) }
 
         val targetUrl = resolveTargetUrl(intent)
         if (!targetUrl.isNullOrEmpty()) {
@@ -84,50 +88,23 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        // Re-assert the high-refresh request so it survives config changes / display topology changes.
-        requestHighRefreshRate()
+        // Re-assert the hints so they survive config changes / display topology changes.
+        PerfMode.apply(this)
     }
 
-    // Treat the stream like a game: pin sustained performance (no thermal drift) and drive the
-    // panel at its highest refresh rate. Cheap "rung 2" perf win before any native rewrite.
-    private fun setupPerformanceMode() {
-        // minSdk 30 → setSustainedPerformanceMode (API 24+) is always available, no guard needed.
-        window.setSustainedPerformanceMode(true)
-        requestHighRefreshRate()
+    override fun onDestroy() {
+        super.onDestroy()
+        powerSaveReceiver?.let { runCatching { unregisterReceiver(it) } }
+        powerSaveReceiver = null
     }
 
-    @Suppress("DEPRECATION")
-    private fun getDisplayCompat(): Display? {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            display
-        } else {
-            windowManager.defaultDisplay
-        }
-    }
-
-    // Ask the compositor for the display mode with the current resolution but the highest refresh
-    // rate (the 3200×1440 panel runs up to 144 Hz). Prefer preferredDisplayModeId — it drives the
-    // panel more reliably than preferredRefreshRate — and fall back to the refresh-rate hint.
-    private fun requestHighRefreshRate() {
-        try {
-            val display: Display = getDisplayCompat() ?: return
-            val current = display.mode
-            val fastest = display.supportedModes
-                .filter {
-                    it.physicalWidth == current.physicalWidth &&
-                        it.physicalHeight == current.physicalHeight
-                }
-                .maxByOrNull { it.refreshRate }
-                ?: return
-
-            val attrs = window.attributes
-            attrs.preferredDisplayModeId = fastest.modeId
-            attrs.preferredRefreshRate = fastest.refreshRate
-            window.attributes = attrs
-        } catch (e: Exception) {
-            // Some vendors restrict display-mode access; never crash over a perf hint.
-            e.printStackTrace()
-        }
+    /**
+     * Tell the web client to enter/leave Battery Saver (half resolution, 30 fps cap). The hook is
+     * defined in ts/lib.ts; a page that has not finished loading simply has no function yet, and
+     * [onPageFinished] re-pushes the current state.
+     */
+    private fun pushBatterySaver(saving: Boolean) {
+        webView.evaluateJavascript("window.weylus_set_battery_saver?.($saving)", null)
     }
 
     private fun setupWindowFlags() {
@@ -186,6 +163,7 @@ class MainActivity : Activity() {
                     isInitialPageLoaded = true
                     reloadDelayMs = 500L
                     hideConnecting()
+                    pushBatterySaver(PerfMode.isPowerSaving(this@MainActivity))
                 }
 
                 override fun onReceivedError(

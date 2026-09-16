@@ -5,6 +5,7 @@ import {
   type QualitySettings,
   getStatus,
   getQuality,
+  getVirtualDisplay,
   startServer,
   stopServer,
   setQuality,
@@ -36,10 +37,13 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = createSignal(false);
 
   onMount(async () => {
-    const [s, q] = await Promise.all([getStatus(), getQuality()]);
+    // The virtual monitor's on/off state lives in the OS (a disable persists across reboots),
+    // so read it rather than defaulting the toggle to off and lying about it.
+    const [s, q, vdOn] = await Promise.all([getStatus(), getQuality(), getVirtualDisplay()]);
     setStatus(s);
     setCode(s.access_code ?? "");
     setQ(q);
+    setVd(vdOn);
 
     const unlistenDev = await onDeviceChanged((d) => {
       setDevices(d);

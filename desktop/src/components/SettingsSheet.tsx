@@ -165,7 +165,10 @@ export function SettingsSheet(props: {
 
         {/* Virtual display / driver */}
         <Well title="Virtual display">
-          <Row label="Virtual monitor" sub={props.vdMsg || "extend onto a virtual screen"}>
+          <Row
+            label="Virtual monitor"
+            sub={props.vdMsg || "off detaches it from the desktop; driver stays installed"}
+          >
             <Toggle
               checked={props.vd}
               onChange={async (v) => {

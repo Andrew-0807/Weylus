@@ -297,7 +297,7 @@ pub fn installed_version_code(serial: &str, pkg: &str) -> io::Result<Option<u32>
 /// `versionCode` of the bundled `com.weylus.shell` APK. **Must be kept in lockstep with
 /// `android/app/build.gradle.kts` `versionCode`** — the zero-touch flow reinstalls when the
 /// device's installed code is lower than this, so bump both together when shipping a new shell.
-pub const SHELL_VERSION_CODE: u32 = 2;
+pub const SHELL_VERSION_CODE: u32 = 3;
 
 /// Install (or reinstall, `-r`) an APK onto the device (`adb install -r <apk>`).
 ///
@@ -370,6 +370,30 @@ fn check_status(output: &Output, ctx: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The zero-touch upgrade (`watcher.rs`) reinstalls only when the device's installed
+    /// versionCode is *lower* than [`SHELL_VERSION_CODE`]. If the gradle bump is forgotten,
+    /// every already-paired tablet silently keeps the stale shell forever — which is exactly
+    /// the "just hand them a new apk" chore the auto-install exists to remove. Pin the lockstep.
+    #[test]
+    fn shell_version_code_matches_gradle() {
+        let gradle = include_str!("../../android/app/build.gradle.kts");
+        let code: u32 = gradle
+            .split("versionCode")
+            .nth(1)
+            .expect("no versionCode in build.gradle.kts")
+            .trim_start_matches([' ', '='])
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse()
+            .expect("versionCode is not a number");
+        assert_eq!(
+            code, SHELL_VERSION_CODE,
+            "android/app/build.gradle.kts versionCode ({code}) and adb::SHELL_VERSION_CODE \
+             ({SHELL_VERSION_CODE}) must be bumped together"
+        );
+    }
 
     #[test]
     fn parses_authorized_and_unauthorized_devices() {

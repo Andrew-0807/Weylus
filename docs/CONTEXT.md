@@ -5,6 +5,7 @@
 ## What's here
 
 - **[`REMAINING.md`](REMAINING.md)** — **The single, authoritative tracker for all remaining work** (Installer/Driver bundling, auto-resolution snapping filter, 2.5K@90 hardware verification, release automation).
+- **[`battery-saver-handoff.md`](battery-saver-handoff.md)** — Battery Saver (client toggle + OS-saver-gated Android perf hints). Feature built & verified; the power A/B is paused on a locked tablet, and picture quality + the second-display path are unreviewed.
 - **[`archive/`](archive/)** — Historical planning documents, contracts, test reports, and the master architectural archive:
   - **[`archive/COMPLETED_CHANGES.md`](archive/COMPLETED_CHANGES.md)** — Master changelog and architectural log of all landed features across Desktop, Android, Core, Transport, and Web layers.
   - `archive/modernization-plan.md` — Initial 5-phase modernization roadmap (Phases 1–5 landed).

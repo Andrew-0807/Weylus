@@ -68,6 +68,7 @@ class NativeStreamActivity : Activity() {
     // Off by default: capturing the cursor triggers the host's per-frame GDI cursor draw which
     // roughly halves fps. Enable when you need to see the PC cursor: --ei cursor 1.
     private var captureCursor = false
+    private var powerSaveReceiver: android.content.BroadcastReceiver? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -78,7 +79,8 @@ class NativeStreamActivity : Activity() {
 
         // REUSE the WebView shell's exact perf flags — they matter for the fps target.
         setupWindowFlags()
-        setupPerformanceMode()
+        PerfMode.apply(this)
+        powerSaveReceiver = PerfMode.watchPowerSave(this) { }
 
         val url = intent.getStringExtra("url")
         if (url.isNullOrEmpty()) {
@@ -89,7 +91,7 @@ class NativeStreamActivity : Activity() {
         // Query the tablet's native panel mode (landscape-normalized) so the host can drive the
         // virtual display to match. supportedModes gives the max refresh at the native resolution.
         var panelHz = nativeRefresh
-        getDisplayCompat()?.let { d ->
+        PerfMode.displayOf(this)?.let { d ->
             val cur = d.mode
             nativeW = maxOf(cur.physicalWidth, cur.physicalHeight)
             nativeH = minOf(cur.physicalWidth, cur.physicalHeight)
@@ -102,6 +104,18 @@ class NativeStreamActivity : Activity() {
         // 244Hz) to actually reach the panel's real rate. fps stays the panel rate (the tablet's
         // true present max); the VDD after over-drive supplies ~that many unique frames.
         nativeRefresh = minOf(244, panelHz * 2)
+        // Same readability rule as the web client (readable_mode in ts/lib.ts): pick the virtual
+        // display mode from the panel's PHYSICAL size (px / densityDpi = inches), not its pixel
+        // count, so a small phone gets a readable Windows desktop rather than a shrunken native
+        // one. 320 px/inch is calibrated on the 11" 3.2K tablet at native; floor 1280 so dialogs
+        // still fit. Also drops the encode/decode load on old devices (maxW/H default to these).
+        val dpi = resources.displayMetrics.densityDpi
+        if (dpi > 0 && nativeW > 0) {
+            val inches = nativeW.toDouble() / dpi
+            val target = minOf(nativeW, maxOf(1280, Math.round(inches * 320).toInt()))
+            nativeH = Math.round(nativeH.toDouble() * target / nativeW).toInt()
+            nativeW = target
+        }
         capId = intent.getIntExtra("cap", 0)
         maxW = intent.getIntExtra("w", nativeW)
         maxH = intent.getIntExtra("h", nativeH)
@@ -200,11 +214,13 @@ class NativeStreamActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        requestHighRefreshRate()
+        PerfMode.apply(this)
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        powerSaveReceiver?.let { runCatching { unregisterReceiver(it) } }
+        powerSaveReceiver = null
         ws?.close(1000, null)
         decoder?.release()
     }
@@ -260,41 +276,6 @@ class NativeStreamActivity : Activity() {
                 Log.i(TAG, "WS closed $code $reason")
             }
         })
-    }
-
-    // --- perf flags (copied verbatim from MainActivity) ---------------------
-    private fun setupPerformanceMode() {
-        window.setSustainedPerformanceMode(true)
-        requestHighRefreshRate()
-    }
-
-    @Suppress("DEPRECATION")
-    private fun getDisplayCompat(): Display? {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            display
-        } else {
-            windowManager.defaultDisplay
-        }
-    }
-
-    private fun requestHighRefreshRate() {
-        try {
-            val display: Display = getDisplayCompat() ?: return
-            val current = display.mode
-            val fastest = display.supportedModes
-                .filter {
-                    it.physicalWidth == current.physicalWidth &&
-                        it.physicalHeight == current.physicalHeight
-                }
-                .maxByOrNull { it.refreshRate }
-                ?: return
-            val attrs = window.attributes
-            attrs.preferredDisplayModeId = fastest.modeId
-            attrs.preferredRefreshRate = fastest.refreshRate
-            window.attributes = attrs
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
     }
 
     private fun setupWindowFlags() {

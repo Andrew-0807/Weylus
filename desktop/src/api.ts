@@ -121,6 +121,8 @@ export const getWebPort = () => invoke<number>("get_web_port");
 export const setWebPort = (port: number) => invoke<void>("set_web_port", { port });
 export const setVirtualDisplay = (enabled: boolean) =>
   invoke<string>("set_virtual_display", { enabled });
+/** Real OS state of the virtual monitor — a disable persists across restarts/reboots. */
+export const getVirtualDisplay = () => invoke<boolean>("get_virtual_display");
 export const listDevices = () => invoke<DeviceInfo[]>("list_devices");
 export const listMonitors = () => invoke<MonitorInfo[]>("list_monitors");
 export const getStartMinimized = () => invoke<boolean>("get_start_minimized");

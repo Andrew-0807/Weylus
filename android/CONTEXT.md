@@ -28,9 +28,17 @@ same web client served by the desktop, unchanged.
   `window.setSustainedPerformanceMode(true)` (kills thermal drift) and a `requestHighRefreshRate()`
   helper that pins the display to the current resolution's highest-refresh mode (drives the 144 Hz
   panel) via `preferredDisplayModeId` with a `preferredRefreshRate` fallback. `setupPerformanceMode`
-  runs in `onCreate`; `requestHighRefreshRate` also runs in `onResume` to survive config/topology
-  changes. All display-mode access is try/catch-guarded — a perf hint never crashes the app. No API
-  guards needed (minSdk 30; `getDisplay`/`setSustainedPerformanceMode`/mode APIs are all ≤ API 30).
+  runs in `onCreate`; it also runs in `onResume` to survive config/topology changes. All
+  display-mode access is try/catch-guarded — a perf hint never crashes the app.
+- **Battery saver gates the perf hints (`PerfMode.kt`).** Both activities share one `PerfMode`
+  object instead of holding duplicate copies. When `PowerManager.isPowerSaveMode` is on it drops
+  sustained-performance mode and clears the refresh-rate pin (`preferredDisplayModeId = 0`), so a
+  phone that cannot out-charge its own draw stops running the panel and compositor at 144 Hz for a
+  stream capped far below that. A runtime `ACTION_POWER_SAVE_MODE_CHANGED` receiver applies it
+  live — quick-settings toggles never resume the activity, so `onResume` alone would go stale.
+  The same receiver calls `window.weylus_set_battery_saver(bool)` in the WebView (defined in
+  `ts/lib.ts`), which ticks the client's **Battery Saver** box: half resolution, 30 fps cap. One
+  OS switch drives panel, compositor and stream together.
 - **Host-injected URL + auto-launch on USB connect.** The desktop launches the Shell via
   `adb … am start -n com.weylus.shell/.MainActivity --es url http://127.0.0.1:<web_port>` right
   after the reverse tunnel comes up, so the USB path needs no in-app config and shows no

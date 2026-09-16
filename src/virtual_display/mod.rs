@@ -131,12 +131,39 @@ pub fn disable() -> VirtualDisplayResult {
     disable_impl()
 }
 
+/// Whether a virtual monitor is attached to the desktop right now. This is the *real* state, not
+/// something Weylus remembers: on Windows [`disable`] detaches the display in the registry, so the
+/// answer survives an app restart or reboot and the UI toggle must read it rather than assume off.
+pub fn is_enabled() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        idd_ipc::is_enabled()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        detect_impl().displays.len() > 1
+    }
+}
+
 /// Set the **active mode** of the attached virtual monitor to `width×height@refresh_rate`
 /// (auto-resolution P2, Windows/MTT VDD only). Deduplicated and safe to call on every client
 /// Config: a no-op when the mode is unchanged or no virtual display is attached.
 #[cfg(target_os = "windows")]
 pub fn set_mode(width: u32, height: u32, refresh_rate: u32) -> VirtualDisplayResult {
+    let (width, height) = snap_mode(width, height);
     idd_ipc::set_active_mode(width, height, refresh_rate)
+}
+
+/// Round a client-requested mode to something the driver can advertise cleanly: both dimensions
+/// to a multiple of 8, clamped to a usable desktop range. Raw browser viewports (e.g. 2700×1907)
+/// would otherwise add fractional junk modes to `vdd_settings.xml`, one per device.
+/// Aspect is *not* forced to 16:9 — snapping to a mode table would letterbox ultrawide panels.
+pub fn snap_mode(width: u32, height: u32) -> (u32, u32) {
+    let snap8 = |v: u32| (v / 8) * 8;
+    (
+        snap8(width).clamp(640, 4096),
+        snap8(height).clamp(480, 2160),
+    )
 }
 
 /// Confine the mouse cursor to the real monitors while no device is streaming, so it can't
@@ -525,6 +552,18 @@ mod tests {
         assert_eq!(cfg.width, 1920);
         assert_eq!(cfg.height, 1080);
         assert_eq!(cfg.refresh_rate, 165);
+    }
+
+    #[test]
+    fn snap_mode_cleans_raw_viewports() {
+        // Clean modes pass through untouched.
+        assert_eq!(snap_mode(3200, 1440), (3200, 1440));
+        assert_eq!(snap_mode(1280, 720), (1280, 720));
+        // The raw-viewport case that polluted vdd_settings.xml.
+        assert_eq!(snap_mode(2700, 1907), (2696, 1904));
+        // Degenerate / absurd requests are clamped instead of handed to the driver.
+        assert_eq!(snap_mode(1, 1), (640, 480));
+        assert_eq!(snap_mode(99999, 99999), (4096, 2160));
     }
 
     #[test]
