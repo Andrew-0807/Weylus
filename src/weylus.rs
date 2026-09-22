@@ -26,20 +26,10 @@ impl Weylus {
         mut on_web_message: impl FnMut(Web2UiMessage) + Send + 'static,
     ) -> Result<(), String> {
         let encoder_options = EncoderOptions {
-            #[cfg(target_os = "linux")]
-            try_vaapi: config.try_vaapi,
-            #[cfg(not(target_os = "linux"))]
-            try_vaapi: false,
-
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             try_nvenc: config.try_nvenc,
             #[cfg(not(any(target_os = "linux", target_os = "windows")))]
             try_nvenc: false,
-
-            #[cfg(target_os = "macos")]
-            try_videotoolbox: config.try_videotoolbox,
-            #[cfg(not(target_os = "macos"))]
-            try_videotoolbox: false,
 
             #[cfg(target_os = "windows")]
             try_mediafoundation: config.try_mediafoundation,

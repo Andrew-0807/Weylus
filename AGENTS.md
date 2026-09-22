@@ -29,8 +29,7 @@ you materially change a folder.
 | `src/virtual_display/` | Virtual monitor control (Parsec VDD today; `idd_ipc`/virtual-display-rs planned) |
 | `ts/` | Vanilla-TS web client (`lib.ts`): MSE video, WS protocol, input capture → `www/static/lib.js` |
 | `www/` | Static assets + HTML templates (`lib.js` is **generated**, do not hand-edit) |
-| `lib/` | C encode layer (`encode_video.c`) + manual `extern "C"` FFI boundary |
-| `deps/` | External-dep build system (ffmpeg/x264/nv-codec); must run before `cargo build` |
+| `src/video/` | Native encode pipeline: D3D11 colour conversion · Media Foundation H.264/HEVC · fMP4 muxer (O3 removed the C/FFmpeg layer; `cargo build` needs no C toolchain, MSYS2 or Bash) |
 | `driver/` | Virtual-display driver orientation (README has detail) |
 | `docs/` | Index of planning docs (BUILD-SPEC.md is the current source of truth) |
 | `android/` | WebView-shell app (already documented) |

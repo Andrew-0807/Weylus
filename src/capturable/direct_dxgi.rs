@@ -19,8 +19,9 @@ use winapi::shared::winerror::*;
 use winapi::um::d3d11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, IID_ID3D11Texture2D,
     D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_RESOURCE_MISC_GDI_COMPATIBLE,
-    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+    D3D11_RESOURCE_MISC_GDI_COMPATIBLE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
 };
 #[cfg(target_os = "windows")]
 use winapi::um::d3dcommon::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
@@ -153,11 +154,15 @@ impl DirectDxgiCapturer {
             let mut feature_level = D3D_FEATURE_LEVEL_11_0;
             let levels = [D3D_FEATURE_LEVEL_11_0];
 
+            // VIDEO_SUPPORT is required for `ID3D11VideoDevice`, which the encoder's colour
+            // conversion stage (`video::csc`) queries off this very device to turn the captured
+            // BGRA texture into NV12 on the GPU. Without it that query fails E_NOINTERFACE and
+            // the whole zero-copy path silently drops to the CPU.
             let hr = D3D11CreateDevice(
                 adapter.as_raw() as *mut _,
                 D3D_DRIVER_TYPE_UNKNOWN,
                 ptr::null_mut(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
                 levels.as_ptr(),
                 1,
                 D3D11_SDK_VERSION,

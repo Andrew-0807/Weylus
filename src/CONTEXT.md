@@ -8,12 +8,11 @@
 - `web.rs` — hyper/fastwebsockets HTTP + WS server; `run(...)`. Serves `www/` assets (index/style/lib.js/fonts, `include_str!`/`include_bytes!`), handles access-code auth, upgrades to WebSocket.
 - `websocket.rs` — per-client `WeylusClientHandler`; owns the video encode thread and `InputDevice`, dispatches `MessageInbound`, streams fMP4 fragments back.
 - `protocol.rs` — serde types for the WS wire protocol: `MessageInbound`/`MessageOutbound`, pointer/wheel/keyboard events, `ClientConfiguration`, `Ping`/`Pong` RTT probes. Must stay in sync with `ts/lib.ts`.
-- `video.rs` — `VideoEncoder` (FFI to `lib/encode_video.c`); `PixelProvider` (RGB/RGB0/BGR0 frame views); `EncoderOptions` (vaapi/nvenc/videotoolbox/mediafoundation toggles).
+- `video/` — native encode pipeline (no C, no FFmpeg): `mod.rs` = `VideoEncoder` facade + `PixelProvider`/`EncoderOptions`; `csc.rs` = D3D11 video-processor BGRA→NV12 + scale; `mft.rs` = Media Foundation hardware H.264/HEVC encoder; `mux.rs` = fragmented-MP4 writer.
 - `input_area.rs` — FLTK stylus-calibration overlay; `get_input_area(...)`. Borderless drag-to-map window triggered by the tablet over WS (`ChooseCustomInputAreas`), owns its own FLTK app/loop. (The old FLTK control panel was removed — replaced by the Tauri+Solid app in `desktop/`.)
 - `config.rs` — clap `Config` (CLI args + serde persisted config); `get_config`/`write_config`. Platform-gated encoder flags.
 - `profile.rs` — composable per-device `Profile` (BUILD-SPEC D6): orthogonal `Source`x`Input`x`VideoConfig` axes, `drawing()`/`second_display()`/`mini_pc()` presets, `ProfileStore` persists JSON per adb serial under `<config>/weylus/profiles/`.
-- `log.rs` — tracing setup; bridges logs to the GUI via mpsc; FFI `init_ffmpeg_logger`.
-- `cerror.rs` — `CError`/`CErrorCode` FFI error struct shared with the C code in `lib/`.
+- `log.rs` — tracing setup; bridges logs to the GUI via mpsc.
 
 ## Subfolders (each has its own CONTEXT.md)
 - `capturable/` — per-OS screen/window capture (`Capturable`/`Recorder` traits).
@@ -23,8 +22,10 @@
 - `strings/` — bundled text assets (`uinput_error.txt`).
 
 ## Video pipeline
-`Capturable::recorder()` → `Recorder::capture()` yields a `PixelProvider` → `VideoEncoder::encode` (C/FFmpeg, `lib/encode_video.c`) emits fMP4 fragments via `write_video_packet` callback → `websocket.rs` sends them over WS → browser MSE (`ts/lib.ts`) appends to a `<video>`.
+`Capturable::recorder()` → `Recorder::capture_gpu()` yields a D3D11 texture (or `capture()` yields a `PixelProvider` for the GDI path) → `csc::Converter` converts/scales to NV12 on the GPU → `mft::MfEncoder` encodes via the vendor's hardware MFT → `mux::Fmp4Muxer` emits one `moof`+`mdat` per frame → `websocket.rs` sends them over WS → browser MSE (`ts/lib.ts`) appends to a `<video>`.
+
+O3 removed the C/FFmpeg layer entirely: encoding, colour conversion and MP4 muxing are Rust over `windows` crate bindings, so there is no `cc`, MSYS2 or Bash in the build.
 
 ## How it's built
-- `build.rs` compiles the C in `lib/` (encode_video.c + uinput on Linux) and links FFmpeg; FFI declared via `extern "C"` in `video.rs`/`log.rs`/`cerror.rs`/`x11.rs`/`uinput_device.rs`.
+- `build.rs` only compiles `ts/lib.ts` → `www/static/lib.js` (invokes `tsc.cmd`/`npx.cmd` directly, never Bash). No C is compiled and no native libraries are linked by hand; the `windows` crate supplies the Direct3D11/Media Foundation bindings.
 - Verify with `cargo check`, `cargo fmt --all -- --check`, `cargo test --bin weylus` (per /AGENTS.md). Web client: `ts/lib.ts` → `www/static/lib.js` via `tsc`.

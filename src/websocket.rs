@@ -17,8 +17,6 @@ use crate::protocol::{
     WeylusReceiver, WeylusSender, WheelEvent,
 };
 
-#[allow(unused_imports)]
-use crate::cerror::CErrorCode;
 use crate::video::{EncoderOptions, VideoEncoder};
 
 struct VideoConfig {
@@ -233,12 +231,7 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
         S: WeylusSender,
     {
         let mut windows = Vec::<String>::new();
-        self.capturables = get_capturables(
-            #[cfg(target_os = "linux")]
-            self.config.wayland_support,
-            #[cfg(target_os = "linux")]
-            self.capture_cursor,
-        );
+        self.capturables = get_capturables();
         self.capturables.iter().for_each(|c| {
             windows.push(c.name());
         });
@@ -258,68 +251,11 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
             false
         };
         if self.capturables.is_empty() {
-            self.capturables = get_capturables(
-                #[cfg(target_os = "linux")]
-                self.config.wayland_support,
-                #[cfg(target_os = "linux")]
-                self.capture_cursor,
-            );
+            self.capturables = get_capturables();
         }
         if config.capturable_id < self.capturables.len() {
             let capturable = self.capturables[config.capturable_id].clone();
 
-            #[cfg(target_os = "linux")]
-            {
-                self.capture_cursor = config.capture_cursor;
-            }
-
-            #[cfg(target_os = "linux")]
-            if config.uinput_support {
-                if self.input_device.as_ref().map_or(true, |d| {
-                    client_name_changed || d.device_type() != InputDeviceType::UInputDevice
-                }) {
-                    let device = crate::input::uinput_device::UInputDevice::new(
-                        capturable.clone(),
-                        &self.client_name,
-                    );
-                    match device {
-                        Ok(d) => self.input_device = Some(Box::new(d)),
-                        Err(e) => {
-                            error!("Failed to create uinput device: {}", e);
-                            if let CErrorCode::UInputNotAccessible = e.to_enum() {
-                                (self.on_uinput_inaccessible)();
-                            }
-                            self.send_message(MessageOutbound::ConfigError(
-                                "Failed to create uinput device!".to_string(),
-                            ));
-                            return;
-                        }
-                    }
-                } else if let Some(d) = self.input_device.as_mut() {
-                    d.set_capturable(capturable.clone());
-                }
-            } else if self
-                .input_device
-                .as_ref()
-                .map_or(true, |d| d.device_type() != InputDeviceType::Dummy)
-            {
-                self.input_device = Some(Box::new(
-                    crate::input::dummy_device::DummyInputDevice::new(capturable.clone()),
-                ));
-            } else if let Some(d) = self.input_device.as_mut() {
-                d.set_capturable(capturable.clone());
-            }
-
-            #[cfg(target_os = "macos")]
-            if self.input_device.is_none() {
-                self.input_device = Some(Box::new(
-                    crate::input::dummy_device::DummyInputDevice::new(capturable.clone()),
-                ));
-            } else {
-                self.input_device
-                    .as_mut()
-                    .map(|d| d.set_capturable(capturable.clone()));
-            }
             #[cfg(target_os = "windows")]
             {
                 let restore = config.restore_cursor.unwrap_or(true);
@@ -331,6 +267,16 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
                 } else if let Some(d) = self.input_device.as_mut() {
                     d.set_capturable(capturable.clone());
                     d.set_restore_cursor(restore);
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                if self.input_device.is_none() {
+                    self.input_device = Some(Box::new(
+                        crate::input::dummy_device::DummyInputDevice::new(capturable.clone()),
+                    ));
+                } else if let Some(d) = self.input_device.as_mut() {
+                    d.set_capturable(capturable.clone());
                 }
             }
 

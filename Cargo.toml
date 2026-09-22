@@ -47,28 +47,13 @@ url = "^2.5"
 winapi = { version = "0.3.9", features = ["d3d11", "d3dcommon", "dxgi", "dxgi1_2", "dxgitype", "setupapi", "ioapiset", "fileapi", "handleapi", "errhandlingapi", "winuser", "wingdi", "consoleapi", "wincon", "libloaderapi"] }
 wio = "0.2.2"
 captrs = "^0.3.1"
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Variant", "Win32_Media_MediaFoundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_Ole"] }
 
 [build-dependencies]
-cc = "^1.1"
 num_cpus = "^1.16"
-
-[target.'cfg(target_os = "linux")'.dependencies]
-dbus = "^0.9"
-gstreamer = "^0.24"
-gstreamer-app = { version = "^0.24", features = ["v1_16"] }
-gstreamer-video = "^0.24"
-
-[target.'cfg(not(target_os = "windows"))'.dependencies]
-pnet_datalink = "^0.35"
-
-[target.'cfg(target_os = "macos")'.dependencies]
-core-foundation = "^0.10"
-core-graphics = "^0.24"
 
 [features]
 bench = []
-ffmpeg-system = []
-va-static = []
 # Two-sided perf instrumentation (BUILD-SPEC "Instrumentation module" / D12).
 # OFF by default → the `metrics` module and its hot-path hooks compile out to zero cost.
 instrumentation = []
@@ -76,16 +61,6 @@ instrumentation = []
 [package.metadata.bundle]
 name = "Weylus"
 identifier = "io.github.h-m-h.weylus"
-
-[package.metadata.deb]
-name = "Weylus"
-section = "graphics"
-priority = "optional"
-assets = [
-    ["target/release/weylus", "usr/bin/weylus", "755"],
-    ["weylus.desktop", "usr/share/applications/weylus.desktop", "755"],
-    ["Readme.md", "usr/share/doc/weylus/README", "644"],
-]
 
 [profile.release]
 lto = true

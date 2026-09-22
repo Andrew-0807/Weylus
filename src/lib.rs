@@ -15,7 +15,6 @@
 extern crate bitflags;
 
 pub mod capturable;
-pub mod cerror;
 pub mod config;
 pub mod input;
 pub mod input_area;

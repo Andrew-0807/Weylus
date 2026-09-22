@@ -14,14 +14,6 @@ pub struct Config {
     pub bind_address: IpAddr,
     #[arg(long, default_value = "1701", help = "Web port")]
     pub web_port: u16,
-    #[cfg(target_os = "linux")]
-    #[arg(
-        long,
-        default_value_t = true,
-        help = "Try to use hardware acceleration through the Video Acceleration API."
-    )]
-    #[serde(default = "default_true")]
-    pub try_vaapi: bool,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[arg(
         long,
@@ -30,14 +22,6 @@ pub struct Config {
     )]
     #[serde(default = "default_true")]
     pub try_nvenc: bool,
-    #[cfg(target_os = "macos")]
-    #[arg(
-        long,
-        default_value_t = true,
-        help = "Try to use hardware acceleration through the VideoToolbox API."
-    )]
-    #[serde(default = "default_true")]
-    pub try_videotoolbox: bool,
     #[cfg(target_os = "windows")]
     #[arg(
         long,
