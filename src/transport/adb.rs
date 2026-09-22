@@ -217,7 +217,10 @@ pub fn open_url(serial: &str, url: &str) -> io::Result<()> {
 
 /// Launch the Weylus Android shell directly, injecting the loopback URL.
 ///
-/// Shells out to `am start -n com.weylus.shell/.MainActivity -a android.intent.action.VIEW --es url <url>`.
+/// Shells out to `am start -n com.weylus.shell/.NativeStreamActivity -a android.intent.action.VIEW
+/// --es url <url>`. The native MediaCodec client is the default (measured ~32% more presented fps
+/// and a quarter of the WebView's latency); it reads `?capturable=` out of the URL the same way the
+/// web client does. `.MainActivity` (WebView + address dialog) stays the LAN/manual fallback.
 /// If the shell app is not installed, `am start` will print an `Error:` message, returning an `Err`.
 pub fn open_app(serial: &str, url: &str) -> io::Result<()> {
     // Single-quote the URL: `adb shell` hands the command to the device shell, which
@@ -231,7 +234,7 @@ pub fn open_app(serial: &str, url: &str) -> io::Result<()> {
             "am",
             "start",
             "-n",
-            "com.weylus.shell/.MainActivity",
+            "com.weylus.shell/.NativeStreamActivity",
             "-a",
             "android.intent.action.VIEW",
             "--es",
@@ -297,7 +300,7 @@ pub fn installed_version_code(serial: &str, pkg: &str) -> io::Result<Option<u32>
 /// `versionCode` of the bundled `com.weylus.shell` APK. **Must be kept in lockstep with
 /// `android/app/build.gradle.kts` `versionCode`** — the zero-touch flow reinstalls when the
 /// device's installed code is lower than this, so bump both together when shipping a new shell.
-pub const SHELL_VERSION_CODE: u32 = 3;
+pub const SHELL_VERSION_CODE: u32 = 4;
 
 /// Install (or reinstall, `-r`) an APK onto the device (`adb install -r <apk>`).
 ///

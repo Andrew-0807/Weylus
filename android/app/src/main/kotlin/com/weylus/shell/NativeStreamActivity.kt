@@ -2,10 +2,15 @@ package com.weylus.shell
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.Context
+import android.content.Intent
 import android.media.MediaCodec
 import android.media.MediaFormat
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.Display
 import android.view.MotionEvent
@@ -38,7 +43,12 @@ import kotlin.concurrent.thread
  * Input: touch/pen/mouse on the SurfaceView are forwarded as the SAME `PointerEvent` JSON the
  * browser sends (normalized [0,1] over the video rect). The surface fills the screen and the host
  * drives the virtual display to the tablet's native mode, so the aspect matches and touchX/viewW
- * is the correct normalized coord (see setupTouchInput). No reconnect. Prove the win.
+ * is the correct normalized coord (see setupTouchInput).
+ *
+ * Reconnects on its own: the WS dropping (cable out, tablet asleep, host restarted) schedules a
+ * backoff retry that rebuilds the decoder for the fresh init segment. Launched with no `url` extra
+ * (the LAUNCHER icon) it reuses the last address MainActivity saved, or hands off to MainActivity
+ * for the address dialog.
  */
 class NativeStreamActivity : Activity() {
 
@@ -69,6 +79,15 @@ class NativeStreamActivity : Activity() {
     // roughly halves fps. Enable when you need to see the PC cursor: --ei cursor 1.
     private var captureCursor = false
     private var powerSaveReceiver: android.content.BroadcastReceiver? = null
+    // `?capturable=<name|index>` from the URL (same hint the web client honors), or --es caphint.
+    // The host's zero-touch launch points us at the virtual display this way.
+    private var capHint: String? = null
+
+    // Reconnect state. All of it is touched on the main thread only.
+    private val handler = Handler(Looper.getMainLooper())
+    private var wsUrl = ""
+    private var reconnectDelayMs = 500L
+    private var stopping = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -82,12 +101,18 @@ class NativeStreamActivity : Activity() {
         PerfMode.apply(this)
         powerSaveReceiver = PerfMode.watchPowerSave(this) { }
 
-        val url = intent.getStringExtra("url")
+        // Launcher start has no `url` extra: reuse the address MainActivity remembered, else hand
+        // off to MainActivity, which owns the address dialog (we have no equivalent).
+        val prefs = getSharedPreferences("weylus_shell_prefs", Context.MODE_PRIVATE)
+        val url = intent.getStringExtra("url")?.takeIf { it.isNotEmpty() }
+            ?: prefs.getString("last_url", null)
         if (url.isNullOrEmpty()) {
-            Log.e(TAG, "No --es url extra; nothing to connect to.")
+            Log.i(TAG, "No url extra and no saved address; falling back to MainActivity.")
+            startActivity(Intent(this, MainActivity::class.java))
             finish()
             return
         }
+        prefs.edit().putString("last_url", url).apply()
         // Query the tablet's native panel mode (landscape-normalized) so the host can drive the
         // virtual display to match. supportedModes gives the max refresh at the native resolution.
         var panelHz = nativeRefresh
@@ -104,19 +129,19 @@ class NativeStreamActivity : Activity() {
         // 244Hz) to actually reach the panel's real rate. fps stays the panel rate (the tablet's
         // true present max); the VDD after over-drive supplies ~that many unique frames.
         nativeRefresh = minOf(244, panelHz * 2)
-        // Same readability rule as the web client (readable_mode in ts/lib.ts): pick the virtual
-        // display mode from the panel's PHYSICAL size (px / densityDpi = inches), not its pixel
-        // count, so a small phone gets a readable Windows desktop rather than a shrunken native
-        // one. 320 px/inch is calibrated on the 11" 3.2K tablet at native; floor 1280 so dialogs
-        // still fit. Also drops the encode/decode load on old devices (maxW/H default to these).
-        val dpi = resources.displayMetrics.densityDpi
-        if (dpi > 0 && nativeW > 0) {
-            val inches = nativeW.toDouble() / dpi
-            val target = minOf(nativeW, maxOf(1280, Math.round(inches * 320).toInt()))
-            nativeH = Math.round(nativeH.toDouble() * target / nativeW).toInt()
-            nativeW = target
-        }
+        // No readability downscale here (the web client's readable_mode): it was silently reporting
+        // the reduced size as native_*, so the host drove the virtual display to 2280x1608 on a
+        // 3000x2120 panel. Report the real panel mode; --ei w/h still scales the request down, but
+        // keep them equal to the display mode or the host loses its D3D11 zero-copy path.
         capId = intent.getIntExtra("cap", 0)
+        val q = runCatching { Uri.parse(url) }.getOrNull()
+        capHint = intent.getStringExtra("caphint") ?: q?.getQueryParameter("capturable")
+        // The zero-touch launch carries the PC-side Profile as ?w/?h (ts/lib.ts honors them too).
+        // When present the PC owns the size, so report it as native_* as well — the display mode
+        // and the requested video size have to stay equal or the host drops its zero-copy path.
+        val qw = q?.getQueryParameter("w")?.toIntOrNull()
+        val qh = q?.getQueryParameter("h")?.toIntOrNull()
+        if (qw != null && qh != null && qw > 0 && qh > 0) { nativeW = qw; nativeH = qh }
         maxW = intent.getIntExtra("w", nativeW)
         maxH = intent.getIntExtra("h", nativeH)
         // Request the over-drive rate (not the panel rate): the host's frame-rate pacing would
@@ -127,9 +152,9 @@ class NativeStreamActivity : Activity() {
         nativeRefresh = intent.getIntExtra("refresh", nativeRefresh)
         codec = intent.getStringExtra("codec") ?: "hevc"
         captureCursor = intent.getIntExtra("cursor", 0) == 1
-        val wsUrl = toWsUrl(url)
-        Log.i(TAG, "Native stream connecting to $wsUrl (cap=$capId ${maxW}x${maxH}@$fps " +
-            "native=${nativeW}x${nativeH}@$nativeRefresh)")
+        wsUrl = toWsUrl(url)
+        Log.i(TAG, "Native stream connecting to $wsUrl (cap=$capId hint=$capHint " +
+            "${maxW}x${maxH}@$fps native=${nativeW}x${nativeH}@$nativeRefresh)")
 
         surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
@@ -207,6 +232,19 @@ class NativeStreamActivity : Activity() {
             """"tilt_x":0,"tilt_y":0,"twist":0,"width":0.0,"height":0.0}}"""
     }
 
+    /**
+     * launchMode=singleTask: a second `am start` (the host re-launching us in a newly chosen
+     * profile) reuses this instance, so the new extras would otherwise be ignored. Re-run onCreate
+     * with them.
+     */
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        val url = intent?.getStringExtra("url")
+        if (url.isNullOrEmpty() || runCatching { toWsUrl(url) }.getOrNull() == wsUrl) return
+        setIntent(intent)
+        recreate()
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) hideSystemBars()
@@ -215,10 +253,18 @@ class NativeStreamActivity : Activity() {
     override fun onResume() {
         super.onResume()
         PerfMode.apply(this)
+        // Coming back from sleep the socket is usually already dead; don't sit out the backoff.
+        // decoder == null means onCreate's surfaceCreated hasn't run yet, which does the first connect.
+        if (ws == null && decoder != null && !stopping) {
+            reconnectDelayMs = 500L
+            restart()
+        }
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        stopping = true
+        handler.removeCallbacksAndMessages(null)
         powerSaveReceiver?.let { runCatching { unregisterReceiver(it) } }
         powerSaveReceiver = null
         ws?.close(1000, null)
@@ -243,6 +289,7 @@ class NativeStreamActivity : Activity() {
         val req = Request.Builder().url(wsUrl).build()
         ws = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                handler.post { reconnectDelayMs = 500L }
                 // The server's capturable list is empty until GetCapturableList is called;
                 // Config's capturable_id indexes into it, so ask FIRST, then send Config on the
                 // CapturableList reply (mirrors the web client). Otherwise: "invalid id 0".
@@ -254,6 +301,7 @@ class NativeStreamActivity : Activity() {
                 // Bare JSON strings: "ConfigOk" then "NewVideo". Everything after is binary fMP4.
                 Log.i(TAG, "WS text: $text")
                 if (text.contains("CapturableList")) {
+                    resolveCapId(text)
                     // capturable_id 0 = first entry = primary display. Windows host => no uinput_support.
                     val config = """{"Config":{"capturable_id":$capId,"capture_cursor":$captureCursor,""" +
                         """"max_width":$maxW,"max_height":$maxH,"client_name":"native","frame_rate":$fps.0,""" +
@@ -270,12 +318,60 @@ class NativeStreamActivity : Activity() {
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 Log.e(TAG, "WS failure", t)
+                scheduleReconnect(webSocket)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 Log.i(TAG, "WS closed $code $reason")
+                scheduleReconnect(webSocket)
             }
         })
+    }
+
+    /**
+     * Pick the capturable by `?capturable=` name/index, mirroring match_capturable in ts/lib.ts.
+     * An explicit `--ei cap N` wins (that is how the perf scripts target a display).
+     */
+    private fun resolveCapId(listJson: String) {
+        val hint = capHint ?: return
+        if (intent.hasExtra("cap")) return
+        hint.toIntOrNull()?.let { capId = it; return }
+        val names = runCatching {
+            org.json.JSONObject(listJson).getJSONArray("CapturableList")
+        }.getOrNull() ?: return
+        for (i in 0 until names.length()) {
+            if (names.getString(i).contains(hint, ignoreCase = true)) {
+                capId = i
+                Log.i(TAG, "capturable '$hint' -> index $i (${names.getString(i)})")
+                return
+            }
+        }
+        Log.w(TAG, "capturable '$hint' not in list; staying on index $capId")
+    }
+
+    /**
+     * The socket died (cable out, host restarted, tablet slept). Rebuild everything after a
+     * backoff: the fresh stream starts with its own init segment, which the existing [Decoder]
+     * would ignore, so it is replaced rather than reused.
+     */
+    private fun scheduleReconnect(from: WebSocket) = handler.post {
+        if (stopping || from !== ws) return@post  // already retrying, or a stale listener
+        ws = null
+        handler.postDelayed({
+            if (stopping || isFinishing || isDestroyed) return@postDelayed
+            restart()
+        }, reconnectDelayMs)
+        reconnectDelayMs = (reconnectDelayMs * 2).coerceAtMost(5000L)
+    }
+
+    private fun restart() {
+        Log.i(TAG, "reconnecting to $wsUrl")
+        handler.removeCallbacksAndMessages(null)
+        ws?.close(1000, null)
+        ws = null
+        decoder?.release()
+        decoder = Decoder(surfaceView.holder.surface)
+        connect(wsUrl)
     }
 
     private fun setupWindowFlags() {
