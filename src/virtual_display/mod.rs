@@ -16,6 +16,9 @@
 //! - **Other OSes:** unsupported.
 
 #[cfg(target_os = "windows")]
+pub mod elevate;
+
+#[cfg(target_os = "windows")]
 mod idd_ipc;
 
 #[cfg(target_os = "windows")]

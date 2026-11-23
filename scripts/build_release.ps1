@@ -2,15 +2,14 @@
 # One-shot Weylus desktop release build (Windows-first, Tauri v2).
 #
 # Orchestrates, fail-fast:
-#   1. Preflight  -> JDK present, ffmpeg dist is NVENC-enabled
+#   1. Preflight  -> JDK present
 #   2. Android APK  -> desktop/src-tauri/resources/weylus-shell.apk
 #   3. Signed MTT VDD virtual-display driver -> desktop/src-tauri/resources/driver/
 #   4. Bundled adb (platform-tools) -> desktop/src-tauri/resources/adb/
 #   5. Tauri bundle (msi + nsis) under target/release/bundle/
 #
-# ffmpeg (WITH h264_nvenc/hevc_nvenc) is built + STATICALLY linked by cargo's build.rs from
-# deps/ during step 5 — there are no ffmpeg DLLs to ship (NVENC calls the system NVIDIA driver's
-# nvEncodeAPI64.dll at runtime). The driver is installed IN-APP (Settings panel -> pnputil, which
+# Video encoding is Rust over Media Foundation (`windows` crate), so step 5 needs no C toolchain
+# and ships no codec DLLs. The driver is installed IN-APP (Settings panel -> pnputil, which
 # self-elevates via UAC), so no custom NSIS install hook is needed here.
 #
 # NOT signed: this build produces an UNSIGNED installer + the app exe is unsigned (no code-signing
@@ -58,7 +57,7 @@ Log 'Preflight checks'
 
 # JDK (gradlew needs one). If current JAVA_HOME is > Java 21 (unsupported by Gradle 8), pick an installed JDK 21/17.
 if (Test-Path 'E:\Apps\scoop\apps\temurin21-jdk\current') {
-    $ver = & (Join-Path ($env:JAVA_HOME ?? "") 'bin\java.exe') -version 2>&1 | Out-String
+    $ver = if ($env:JAVA_HOME) { & (Join-Path $env:JAVA_HOME 'bin\java.exe') -version 2>&1 | Out-String }
     if ($ver -match '"2[5-9]' -or -not ($env:JAVA_HOME)) {
         $env:JAVA_HOME = 'E:\Apps\scoop\apps\temurin21-jdk\current'
         $env:PATH = "$env:JAVA_HOME\bin;$env:PATH"
@@ -68,21 +67,6 @@ $javaOk = ($env:JAVA_HOME) -and (Test-Path (Join-Path $env:JAVA_HOME 'bin\java.e
 if (-not $javaOk) { $javaOk = [bool](Get-Command java -ErrorAction SilentlyContinue) }
 if (-not $javaOk) {
     throw "No JDK found. Set JAVA_HOME to a JDK 17-21 install (gradlew needs it), or put java on PATH."
-}
-
-# ffmpeg must be the NVENC build. build.rs skips rebuilding deps/dist_windows if it already exists,
-# so a stale software-only (e.g. restored dist_windows.noHW.bak) dir would silently ship without
-# hardware encoding. Catch that here rather than in a user's laggy stream.
-$avcodec = Join-Path $RepoRoot 'deps\dist_windows\lib\avcodec.lib'
-if (Test-Path $avcodec) {
-    if (Select-String -Path $avcodec -Pattern 'h264_nvenc' -Quiet) {
-        Log 'ffmpeg NVENC present (h264_nvenc found in dist_windows).'
-    } else {
-        throw "deps/dist_windows ffmpeg has NO NVENC (h264_nvenc missing). Delete deps/dist_windows " +
-              "and let build.rs rebuild it (deps/build.sh enables --enable-nvenc) so the release ships HW encoding."
-    }
-} else {
-    Warn "deps/dist_windows not built yet; build.rs will build ffmpeg (with NVENC) from deps/ during the Tauri build."
 }
 
 # =============================================================================
@@ -105,6 +89,7 @@ $gradlew = Join-Path $Android 'gradlew.bat'
 Push-Location $Android
 try {
     & $gradlew assembleRelease
+    if ($LASTEXITCODE -ne 0) { throw "assembleRelease failed (exit $LASTEXITCODE); APK not staged." }
     $apkSrc = Join-Path $Android 'app\build\outputs\apk\release\app-release.apk'
     if (-not (Test-Path $apkSrc)) {
         throw "assembleRelease produced no app-release.apk at $apkSrc."
@@ -202,25 +187,27 @@ finally {
 }
 
 # =============================================================================
-# 5. Tauri bundle (builds + statically links the NVENC ffmpeg via build.rs)
+# 5. Tauri bundle
 # =============================================================================
 Log 'Building desktop Tauri bundle'
 if (-not (Test-Path (Join-Path $Desktop 'node_modules'))) {
     Log 'installing desktop npm deps'
     npm --prefix $Desktop install
+    if ($LASTEXITCODE -ne 0) { throw "npm install failed (exit $LASTEXITCODE)." }
 }
+$buildStart = Get-Date
 npm --prefix $Desktop run tauri build
+if ($LASTEXITCODE -ne 0) { throw "tauri build failed (exit $LASTEXITCODE)." }
 
 $bundleDir = Join-Path $RepoRoot 'target\release\bundle'
 if (-not (Test-Path $bundleDir)) {
     $bundleDir = Join-Path $Desktop 'src-tauri\target\release\bundle'
 }
-$installers = Get-ChildItem $bundleDir -Recurse -Include '*.msi', '*.exe' -ErrorAction SilentlyContinue
-if ($installers) {
-    Log 'Produced installers (UNSIGNED - SmartScreen will warn):'
-    $installers | ForEach-Object { Write-Host "    $($_.FullName)" -ForegroundColor Green }
-} else {
-    Warn "no .msi/.exe found under $bundleDir"
-}
+# The bundle folder keeps installers from earlier runs, so report only files this build wrote.
+$installers = Get-ChildItem $bundleDir -Recurse -Include '*.msi', '*.exe' -ErrorAction SilentlyContinue |
+    Where-Object { $_.LastWriteTime -ge $buildStart }
+if (-not $installers) { throw "tauri build wrote no .msi/.exe under $bundleDir." }
+Log 'Produced installers (UNSIGNED - SmartScreen will warn):'
+$installers | ForEach-Object { Write-Host "    $($_.FullName)" -ForegroundColor Green }
 
 Log 'Done.'

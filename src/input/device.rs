@@ -4,7 +4,6 @@ use crate::protocol::{KeyboardEvent, PointerEvent, WheelEvent};
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
 pub enum InputDeviceType {
     Dummy,
-    UInputDevice,
     #[cfg(target_os = "windows")]
     WindowsInput,
 }

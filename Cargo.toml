@@ -46,6 +46,7 @@ url = "^2.5"
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3.9", features = ["d3d11", "d3dcommon", "dxgi", "dxgi1_2", "dxgitype", "setupapi", "ioapiset", "fileapi", "handleapi", "errhandlingapi", "winuser", "wingdi", "consoleapi", "wincon", "libloaderapi"] }
 wio = "0.2.2"
+sha2 = "0.10"
 captrs = "^0.3.1"
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Variant", "Win32_Media_MediaFoundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_Ole"] }
 

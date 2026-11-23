@@ -88,7 +88,7 @@ export default function App() {
   return (
     <Sheet>
       {/* Header */}
-      <header class="flex items-center justify-between px-1">
+      <header class="flex items-center justify-between">
         <div class="flex items-center gap-2">
           <img src="/weylus-mark.png" alt="" class="h-6 w-6" />
           <span class="text-base font-semibold">Weylus</span>
@@ -136,10 +136,9 @@ export default function App() {
         )}
       </For>
 
-      {/* Compact wells sit side-by-side when the panel is wide, collapse to one
-          column when it's narrowed (auto-fit, no breakpoints). Profile stays
-          full-width below. */}
-      <div class="grid gap-3 grid-cols-[repeat(auto-fit,minmax(300px,1fr))]">
+      {/* Server and Devices sit side by side when the column is wide and stack
+          when it is narrow (auto-fit, no breakpoints). Profile stays full width. */}
+      <div class="grid grid-cols-[repeat(auto-fit,minmax(min(300px,100%),1fr))] gap-x-8 gap-y-6">
       {/* Server */}
       <Well title="Server">
         <Row label="Weylus server" sub={status().running ? "streaming" : "idle"}>
@@ -148,14 +147,14 @@ export default function App() {
           </Button>
         </Row>
         <Show when={serverError()}>
-          <div class="rounded-small bg-danger/10 border border-danger/30 px-3 py-2 text-xs text-danger flex items-center justify-between">
+          <div class="flex items-center justify-between py-2 text-xs text-err">
             <span class="break-all">{serverError()}</span>
             <button class="ml-2 hover:opacity-75 font-bold cursor-pointer" onClick={() => setServerError(null)}>✕</button>
           </div>
         </Show>
         <Show when={status().running && status().url}>
           <Row label="Connect at">
-            <a class="text-sm font-medium text-accent tnum" href={status().url!}>
+            <a class="break-all text-sm font-medium text-accent tnum" href={status().url!}>
               {status().url}
             </a>
           </Row>
@@ -176,7 +175,7 @@ export default function App() {
         >
           <Row label="Device">
             <select
-              class="rounded-small bg-well px-2 py-1 text-sm text-fg"
+              class="max-w-full rounded-small bg-well px-2 py-1 text-sm text-fg"
               value={selected() ?? ""}
               onChange={(e) => setSelected(e.currentTarget.value)}
             >

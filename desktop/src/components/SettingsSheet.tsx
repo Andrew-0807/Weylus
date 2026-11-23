@@ -20,7 +20,7 @@ import {
   getWebPort,
   setWebPort,
 } from "../api";
-import { Well, Row, Button, Toggle, StatusPill } from "./ui";
+import { Well, Row, Button, Toggle, StatusPill, pageColumn } from "./ui";
 
 /** Button that awaits an async op, shows an in-flight/disabled state, and
  *  surfaces the resolved string (or error) inline below the row. */
@@ -53,7 +53,7 @@ function AsyncButton(props: {
 function Feedback(props: { msg: string; ok: boolean }) {
   return (
     <Show when={props.msg}>
-      <div class={`px-3 pb-2 text-xs ${props.ok ? "text-ok" : "text-err"}`}>{props.msg}</div>
+      <div class={`py-2 text-xs ${props.ok ? "text-ok" : "text-err"}`}>{props.msg}</div>
     </Show>
   );
 }
@@ -110,18 +110,12 @@ export function SettingsSheet(props: {
   };
 
   return (
-    <div
-      class="fixed inset-0 z-50 flex items-start justify-center p-3 overflow-y-auto
-             bg-black/30 backdrop-blur-sm"
-      onClick={props.onClose}
-    >
+    <div class="fixed inset-0 z-50 overflow-y-auto bg-[var(--surface)]">
       <div
-        class="w-full max-w-md rounded-sheet bg-glass shadow-sheet
-               p-4 flex flex-col gap-3 backdrop-blur-glass backdrop-saturate-150 my-3"
+        class={pageColumn}
         style={{ animation: "sheet-in 440ms cubic-bezier(0.32,0.72,0,1)" }}
-        onClick={(e) => e.stopPropagation()}
       >
-        <header class="flex items-center justify-between px-1">
+        <header class="flex items-center justify-between">
           <span class="text-base font-semibold">Settings</span>
           <button
             class="text-fg-muted hover:text-fg text-xl leading-none"
@@ -199,7 +193,7 @@ export function SettingsSheet(props: {
             </div>
           </Row>
           <Feedback msg={driverMsg().msg} ok={driverMsg().ok} />
-          <div class="px-3 pb-2.5 pt-1 text-xs">{barrierLine()}</div>
+          <div class="py-2.5 text-xs">{barrierLine()}</div>
         </Well>
 
         {/* Android app */}
@@ -249,7 +243,7 @@ export function SettingsSheet(props: {
             />
           </Row>
           <Show when={portError()}>
-            <div class="text-xs text-danger">{portError()}</div>
+            <div class="py-2 text-xs text-err">{portError()}</div>
           </Show>
           <Row label="Access code" sub="blank = open access">
             <input

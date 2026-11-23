@@ -44,7 +44,7 @@
 use std::io::Write;
 use std::os::windows::process::CommandExt;
 
-use super::{VirtualDisplayConfig, VirtualDisplayResult};
+use super::{elevate, VirtualDisplayConfig, VirtualDisplayResult};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -56,46 +56,40 @@ struct PnpDeviceInfo {
     disabled: bool,
 }
 
-/// Query the MTT VDD driver device instance ID and status via pnputil.
+/// Parse `instance_id|ConfigManagerErrorCode` rows. Code 0 means started; any other code (22
+/// disabled, 45 disconnected, ...) needs the enable kick, which is a no-op when already enabled.
+/// A started node wins over a stopped one.
+fn parse_device_rows(text: &str) -> Option<PnpDeviceInfo> {
+    let mut best: Option<PnpDeviceInfo> = None;
+    for line in text.lines() {
+        let Some((id, code)) = line.trim().split_once('|') else {
+            continue;
+        };
+        let Ok(code) = code.trim().parse::<u32>() else {
+            continue;
+        };
+        let started = code == 0;
+        if best.as_ref().is_none_or(|b| !b.started && started) {
+            best = Some(PnpDeviceInfo {
+                instance_id: id.trim().to_string(),
+                started,
+                disabled: !started,
+            });
+        }
+    }
+    best
+}
+
+/// Query the MTT VDD device node and its problem code. `Win32_PnPEntity.ConfigManagerErrorCode`
+/// is numeric, so the result does not depend on the Windows display language.
 fn query_mtt_device() -> Result<Option<PnpDeviceInfo>, String> {
-    let out = std::process::Command::new("pnputil")
-        .args(["/enum-devices", "/deviceid", "Root\\MttVDD"])
+    let script = r"Get-CimInstance Win32_PnPEntity | Where-Object { $_.HardwareID -contains 'Root\MttVDD' } | ForEach-Object { $_.PNPDeviceID + '|' + $_.ConfigManagerErrorCode }";
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map_err(|e| format!("failed to run pnputil: {e}"))?;
-
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut instance_id = None;
-    let mut started = false;
-    let mut disabled = false;
-
-    for line in text.lines() {
-        let line_u = line.to_ascii_uppercase();
-        if let Some(idx) = line_u.find("ROOT\\") {
-            if let Some(word) = line[idx..].split_whitespace().next() {
-                instance_id = Some(word.to_string());
-            }
-        }
-        let line_l = line.to_ascii_lowercase();
-        if line_l.contains("status") {
-            // pnputil reports a *disabled* root-enumerated device as "Disconnected", never
-            // "Disabled" (only Get-PnpDevice exposes CM_PROB_DISABLED), so matching on "disable"
-            // never fires and enable() would skip the /enable-device kick and fail on the pipe.
-            // Anything that is not "Started" needs the kick; it is a no-op if already enabled.
-            started = line_l.contains("started");
-            disabled = !started;
-        }
-    }
-
-    if let Some(id) = instance_id {
-        Ok(Some(PnpDeviceInfo {
-            instance_id: id,
-            started,
-            disabled,
-        }))
-    } else {
-        Ok(None)
-    }
+        .map_err(|e| format!("failed to run powershell: {e}"))?;
+    Ok(parse_device_rows(&String::from_utf8_lossy(&out.stdout)))
 }
 
 /// Enable or disable the PnP device without uninstalling the driver files.
@@ -123,8 +117,9 @@ fn set_device_enabled(instance_id: &str, enable: bool) -> Result<(), String> {
     // /disable-device. Enable-PnpDevice drives the same device node through a different API and
     // succeeds there, so retry with the cmdlet before giving up (and once more elevated).
     let cmdlet = format!(
-        "{}-PnpDevice -InstanceId '{instance_id}' -Confirm:$false -ErrorAction Stop",
-        if enable { "Enable" } else { "Disable" }
+        "{}-PnpDevice -InstanceId {} -Confirm:$false -ErrorAction Stop",
+        if enable { "Enable" } else { "Disable" },
+        elevate::ps_quote(instance_id)
     );
     let cmdlet_out = std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &cmdlet])
@@ -137,29 +132,9 @@ fn set_device_enabled(instance_id: &str, enable: bool) -> Result<(), String> {
         }
     }
 
-    // Fall back to elevated execution via PowerShell Start-Process -Verb RunAs
-    let dir = std::env::temp_dir();
-    let stamp = std::process::id();
-    let ps1 = dir.join(format!("weylus-pnp-{stamp}.ps1"));
-    let script = format!("{cmdlet}\nexit $LASTEXITCODE\n");
-    if std::fs::write(&ps1, script).is_err() {
-        return Err("failed to stage elevation script".to_string());
-    }
-
-    let outer = format!(
-        "$p = Start-Process powershell -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','{ps1}' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode",
-        ps1 = ps1.display()
-    );
-
-    let elev_out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &outer])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-
-    let _ = std::fs::remove_file(&ps1);
-
-    match elev_out {
-        Ok(o) if o.status.success() => {
+    // Fall back to elevated execution through the verified bootstrap.
+    match elevate::run(&format!("{cmdlet}\n$script:code = 0\n")) {
+        Ok(r) if r.code == Some(0) => {
             std::thread::sleep(std::time::Duration::from_millis(300));
             Ok(())
         }
@@ -242,24 +217,59 @@ fn send_pipe_command(cmd: &str) -> Result<(), VirtualDisplayResult> {
     Ok(())
 }
 
-/// Check if a specific <resolution> block with both width and height is already in the XML.
-fn is_resolution_present(xml: &str, width: u32, height: u32) -> bool {
+/// Every `<tag>N</tag>` integer in `s`.
+fn tag_u32s(s: &str, tag: &str) -> Vec<u32> {
+    let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some(i) = rest.find(&open) {
+        let after = &rest[i + open.len()..];
+        let Some(j) = after.find(&close) else { break };
+        out.extend(after[..j].trim().parse::<u32>());
+        rest = &after[j + close.len()..];
+    }
+    out
+}
+
+/// Refresh rates the driver advertises for `width×height`: the global list (replicated to every
+/// resolution) plus the rate of each `<resolution>` block for that size.
+fn advertised_rates(xml: &str, width: u32, height: u32) -> Vec<u32> {
+    let mut rates = tag_u32s(xml, "g_refresh_rate");
+    let w_needle = format!("<width>{width}</width>");
+    let h_needle = format!("<height>{height}</height>");
     let mut rest = xml;
-    let w_needle = format!("<width>{}</width>", width);
-    let h_needle = format!("<height>{}</height>", height);
     while let Some(start) = rest.find("<resolution>") {
         let block_start = &rest[start..];
-        if let Some(end) = block_start.find("</resolution>") {
-            let block = &block_start[..end];
-            if block.contains(&w_needle) && block.contains(&h_needle) {
-                return true;
-            }
-            rest = &block_start[end + "</resolution>".len()..];
-        } else {
+        let Some(end) = block_start.find("</resolution>") else {
             break;
+        };
+        let block = &block_start[..end];
+        if block.contains(&w_needle) && block.contains(&h_needle) {
+            rates.extend(tag_u32s(block, "refresh_rate"));
         }
+        rest = &block_start[end + "</resolution>".len()..];
     }
-    false
+    rates
+}
+
+/// [`advertised_rates`] read from the settings file; empty when it is unreadable.
+fn advertised_rates_on_disk(width: u32, height: u32) -> Vec<u32> {
+    std::fs::read_to_string(SETTINGS_PATH)
+        .map(|xml| advertised_rates(&xml, width, height))
+        .unwrap_or_default()
+}
+
+/// The requested rate if advertised, else the nearest advertised one (the lower on a tie). An
+/// empty list means the advertised rates are unknown, so the request stands.
+fn choose_rate(advertised: &[u32], requested: u32) -> u32 {
+    if advertised.contains(&requested) {
+        return requested;
+    }
+    advertised
+        .iter()
+        .copied()
+        .min_by_key(|r| (r.abs_diff(requested), *r))
+        .unwrap_or(requested)
 }
 
 /// Total modes (resolutions × global refresh rates) MttVDD will still create a monitor for.
@@ -302,7 +312,7 @@ fn trim_resolutions(xml: &str, max: usize) -> String {
     out
 }
 
-/// Best-effort: make sure the requested `width×height` is advertised in `vdd_settings.xml`,
+/// Best-effort: make sure the requested `width×height@refresh_rate` is advertised in `vdd_settings.xml`,
 /// prepending it at the top of <resolutions> (and reloading the driver) if absent.
 /// Placing it at the top of <resolutions> tells Windows that this is the primary / recommended
 /// native resolution for the display.
@@ -323,7 +333,7 @@ fn ensure_resolution(config: &VirtualDisplayConfig) -> bool {
             return false;
         }
     };
-    if is_resolution_present(&xml, config.width, config.height) {
+    if advertised_rates(&xml, config.width, config.height).contains(&config.refresh_rate) {
         return false;
     }
     let Some(open_idx) = xml.find("<resolutions>") else {
@@ -359,43 +369,43 @@ fn ensure_resolution(config: &VirtualDisplayConfig) -> bool {
 /// desktop at the requested mode.
 ///
 /// A no-op (no flash) when it is already attached — re-attaching or re-plugging forces a GPU mode
-/// set that flashes every monitor black.
+/// set that flashes every monitor black. Needs no elevation while the device exists; only a device
+/// that is disabled in PnP (or missing) goes through the elevated path.
 pub fn enable(config: &VirtualDisplayConfig) -> VirtualDisplayResult {
-    // Ensure the MTT VDD PnP device is enabled. If currently disabled, re-enable it.
-    match query_mtt_device() {
-        Ok(Some(dev)) => {
-            if dev.disabled {
-                if let Err(e) = set_device_enabled(&dev.instance_id, true) {
-                    return VirtualDisplayResult::Error(format!(
-                        "failed to enable virtual display device: {e}"
-                    ));
-                }
-                if let Err(e) = wait_for_pipe_ready(std::time::Duration::from_secs(5)) {
-                    return VirtualDisplayResult::Error(e);
-                }
-            }
-        }
-        Ok(None) => {
-            return VirtualDisplayResult::Error(
-                "MTT VDD driver device not found. Install it (Settings -> Install driver) — see driver/README.md."
-                    .to_string(),
-            );
-        }
-        Err(e) => {
-            tracing::warn!("Failed to query MTT VDD device status: {e}");
-        }
-    }
-
     let mut sources = virtual_display_sources();
-    if sources.iter().any(|(_, attached)| *attached) {
+    if any_attached(&sources) {
         return VirtualDisplayResult::Success(format!(
             "Virtual display already active ({}×{}@{}).",
             config.width, config.height, config.refresh_rate
         ));
     }
 
-    // No virtual display source at all: the driver has nothing plugged, so ask it for one.
+    // No virtual display source at all: either the PnP device is disabled or the driver has
+    // nothing plugged.
     if sources.is_empty() {
+        match query_mtt_device() {
+            Ok(Some(dev)) => {
+                if dev.disabled {
+                    if let Err(e) = set_device_enabled(&dev.instance_id, true) {
+                        return VirtualDisplayResult::Error(format!(
+                            "failed to enable virtual display device: {e}"
+                        ));
+                    }
+                    if let Err(e) = wait_for_pipe_ready(std::time::Duration::from_secs(5)) {
+                        return VirtualDisplayResult::Error(e);
+                    }
+                }
+            }
+            Ok(None) => {
+                return VirtualDisplayResult::Error(
+                    "MTT VDD driver device not found. Install it (Settings -> Install driver) — see driver/README.md."
+                        .to_string(),
+                );
+            }
+            Err(e) => {
+                tracing::warn!("Failed to query MTT VDD device status: {e}");
+            }
+        }
         ensure_resolution(config);
         if let Err(err) = send_pipe_command("SETDISPLAYCOUNT 1") {
             return err;
@@ -442,46 +452,46 @@ pub fn enable(config: &VirtualDisplayConfig) -> VirtualDisplayResult {
     ))
 }
 
-/// Disable the Weylus virtual monitor by disabling the PnP device node,
-/// so the driver monitor no longer exists in Windows without uninstalling the driver files.
+/// Disable the Weylus virtual monitor by detaching it from the desktop (`ChangeDisplaySettingsExW`,
+/// no elevation). The device stays installed and plugged, so [`enable`] can re-attach it.
 pub fn disable() -> VirtualDisplayResult {
-    // Forget the applied mode: after disabling the monitor's active mode is no longer whatever we
-    // last set, so a later set_active_mode must not dedup itself away.
+    // Forget the applied mode: after detaching, the active mode is no longer whatever we last set,
+    // so a later set_active_mode must not dedup itself away.
     *last_mode().lock().unwrap() = None;
 
-    // Disable the PnP device so the monitor is completely removed from Windows (driver files remain installed)
-    match query_mtt_device() {
-        Ok(Some(dev)) => {
-            if dev.disabled {
-                return VirtualDisplayResult::Success(
-                    "Virtual display is already off.".to_string(),
-                );
-            }
-            if let Err(e) = set_device_enabled(&dev.instance_id, false) {
-                return VirtualDisplayResult::Error(format!(
-                    "failed to disable virtual display device: {e}"
-                ));
-            }
-            VirtualDisplayResult::Success(
-                "Virtual display disabled and device removed.".to_string(),
-            )
-        }
-        Ok(None) => VirtualDisplayResult::Success("Virtual display is already off.".to_string()),
-        Err(e) => VirtualDisplayResult::Error(format!("failed to query device status: {e}")),
+    let attached: Vec<_> = virtual_display_sources()
+        .into_iter()
+        .filter(|(_, attached)| *attached)
+        .collect();
+    if attached.is_empty() {
+        return VirtualDisplayResult::Success("Virtual display is already off.".to_string());
     }
+    for (device, _) in &attached {
+        let rc = detach(device);
+        if rc != 0 {
+            return VirtualDisplayResult::Error(format!(
+                "detaching the virtual display failed (ChangeDisplaySettingsEx rc={rc})"
+            ));
+        }
+    }
+    let rc = apply_display_changes();
+    if rc != 0 {
+        return VirtualDisplayResult::Error(format!(
+            "applying the display topology change failed (rc={rc})"
+        ));
+    }
+    VirtualDisplayResult::Success("Virtual display disabled.".to_string())
 }
 
-/// Whether a virtual display is currently active: device must not be disabled and must be
-/// attached to the desktop.
+/// Whether a virtual display is currently attached to the desktop. A PnP-disabled device has no
+/// display source, so it reads as off.
 pub fn is_enabled() -> bool {
-    if let Ok(Some(dev)) = query_mtt_device() {
-        if dev.disabled {
-            return false;
-        }
-    }
-    virtual_display_sources()
-        .iter()
-        .any(|(_, attached)| *attached)
+    any_attached(&virtual_display_sources())
+}
+
+/// Whether any virtual display source is attached to the desktop.
+fn any_attached(sources: &[([u16; 32], bool)]) -> bool {
+    sources.iter().any(|(_, attached)| *attached)
 }
 
 // ── Desktop attach/detach ────────────────────────────────────────────────────
@@ -590,6 +600,15 @@ fn attach(device: &[u16; 32], width: u32, height: u32, refresh_rate: u32, x: i32
     stage_mode(device, &mut dm)
 }
 
+/// Detach a display source from the desktop: a zeroed width and height removes it from the
+/// topology, the same as "Disconnect this display" in Windows Settings.
+fn detach(device: &[u16; 32]) -> i32 {
+    use winapi::um::wingdi::{DEVMODEW, DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION};
+    let mut dm: DEVMODEW = unsafe { std::mem::zeroed() };
+    dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
+    stage_mode(device, &mut dm)
+}
+
 /// Commit every staged [`stage_mode`] change as a single desktop topology change.
 fn apply_display_changes() -> i32 {
     use winapi::um::winuser::ChangeDisplaySettingsExW;
@@ -624,12 +643,23 @@ pub fn set_active_mode(width: u32, height: u32, refresh_rate: u32) -> VirtualDis
         return VirtualDisplayResult::Success("virtual display mode unchanged".to_string());
     }
 
+    // A display the user turned off stays off: advertising a mode restarts the device, which would
+    // re-enable it (and can raise a UAC prompt).
+    if !any_attached(&virtual_display_sources()) {
+        return VirtualDisplayResult::Success(
+            "virtual display is off; mode not applied".to_string(),
+        );
+    }
+
     // The mode must be advertised before the switch will take (else DISP_CHANGE_BADMODE).
     let reloaded = ensure_resolution(&VirtualDisplayConfig {
         width,
         height,
         refresh_rate,
     });
+    // Panels can ask for a rate the driver does not list; fall back to the nearest one it does.
+    let requested_rate = refresh_rate;
+    let refresh_rate = choose_rate(&advertised_rates_on_disk(width, height), refresh_rate);
     // Advertising a new mode restarts the PnP device, which takes the monitor off the desktop.
     // Plug it back in (and attach it at the requested mode) before touching its mode table.
     if reloaded {
@@ -657,7 +687,7 @@ pub fn set_active_mode(width: u32, height: u32, refresh_rate: u32) -> VirtualDis
     let rc = unsafe { change_display_mode(&name, width, height, refresh_rate) };
 
     if rc == 0 {
-        *last_mode().lock().unwrap() = Some((width, height, refresh_rate));
+        *last_mode().lock().unwrap() = Some((width, height, requested_rate));
         tracing::info!("virtual display successfully set to {width}×{height}@{refresh_rate}");
         VirtualDisplayResult::Success(format!(
             "virtual display set to {width}×{height}@{refresh_rate}"
@@ -755,5 +785,37 @@ mod tests {
             encode_command("RELOAD_DRIVER").len(),
             "RELOAD_DRIVER".len() * 2
         );
+    }
+
+    #[test]
+    fn mode_gate_needs_an_attached_source() {
+        let d = [0u16; 32];
+        assert!(!any_attached(&[]));
+        assert!(!any_attached(&[(d, false)]));
+        assert!(any_attached(&[(d, false), (d, true)]));
+    }
+
+    #[test]
+    fn rate_choice_prefers_exact_then_nearest() {
+        let xml = "<g_refresh_rate>60</g_refresh_rate><g_refresh_rate>120</g_refresh_rate>\
+            <resolution><width>1920</width><height>1080</height><refresh_rate>180</refresh_rate></resolution>\
+            <resolution><width>800</width><height>600</height><refresh_rate>30</refresh_rate></resolution>";
+        let rates = advertised_rates(xml, 1920, 1080);
+        assert_eq!(rates, vec![60, 120, 180]);
+        assert_eq!(choose_rate(&rates, 180), 180);
+        assert_eq!(choose_rate(&rates, 240), 180);
+        assert_eq!(choose_rate(&rates, 90), 60); // tie goes to the lower rate
+        assert_eq!(choose_rate(&[], 90), 90);
+    }
+
+    #[test]
+    fn device_rows_parse_without_locale_text() {
+        assert_eq!(parse_device_rows(""), None);
+        assert_eq!(parse_device_rows("garbage\nROOT\\DISPLAY\\0000|x"), None);
+        let d = parse_device_rows("ROOT\\DISPLAY\\0000|22\r\n").unwrap();
+        assert!(d.disabled && !d.started);
+        let d = parse_device_rows("ROOT\\DISPLAY\\0000|22\nROOT\\DISPLAY\\0001|0\n").unwrap();
+        assert_eq!(d.instance_id, "ROOT\\DISPLAY\\0001");
+        assert!(d.started && !d.disabled);
     }
 }

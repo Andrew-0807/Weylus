@@ -300,8 +300,24 @@ pub fn set_quality(quality: QualitySettings, state: State<SharedState>) {
 
 // ── Virtual display ──────────────────────────────────────────────────────────
 
+/// Runs a blocking closure off the command thread and turns a panicked or cancelled task into an
+/// error string.
+async fn blocking<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("background task failed: {e}"))?
+}
+
 #[tauri::command]
-pub fn set_virtual_display(enabled: bool) -> Result<String, String> {
+pub async fn set_virtual_display(enabled: bool) -> Result<String, String> {
+    blocking(move || set_virtual_display_blocking(enabled)).await
+}
+
+fn set_virtual_display_blocking(enabled: bool) -> Result<String, String> {
     use weylus::virtual_display::VirtualDisplayResult::*;
     let result = if enabled {
         let r = virtual_display::enable(&VirtualDisplayConfig::default());
@@ -322,8 +338,8 @@ pub fn set_virtual_display(enabled: bool) -> Result<String, String> {
 /// Real current state of the virtual monitor, for the settings toggle. Read from the OS, not from
 /// anything we remember: a `disable()` persists across app restarts and reboots.
 #[tauri::command]
-pub fn get_virtual_display() -> bool {
-    virtual_display::is_enabled()
+pub async fn get_virtual_display() -> Result<bool, String> {
+    blocking(|| Ok(virtual_display::is_enabled())).await
 }
 
 // ── Device detection ─────────────────────────────────────────────────────────
@@ -377,7 +393,7 @@ pub fn uninstall_apk(serial: String) -> Result<String, String> {
 // ── Virtual-display driver install / uninstall (Windows, pnputil) ───────────────
 
 /// Run pnputil with the given args, capturing stdout+stderr+exit code (NON-elevated).
-/// Only safe for read-only queries like `/enum-drivers`; mutating ops go through [`elevated_ps`].
+/// Only safe for read-only queries like `/enum-drivers`; mutating ops go through `driver_setup::elevated_ps`.
 /// CREATE_NO_WINDOW so no console flashes (mirrors the core's adb pattern).
 #[cfg(target_os = "windows")]
 fn pnputil(args: &[&str]) -> Result<(bool, String), String> {
@@ -393,87 +409,629 @@ fn pnputil(args: &[&str]) -> Result<(bool, String), String> {
     Ok((out.status.success(), text))
 }
 
-/// Run a PowerShell `script` **elevated** (UAC prompt), returning `(pnputil_succeeded, output)`.
-///
-/// Driver (un)install via pnputil needs admin. Rather than force the whole tray agent to run
-/// elevated — which would nag UAC on every launch and break the Run-key launch-on-login the app
-/// offers — we elevate just this one operation via ShellExecute "runas". An elevated child can't
-/// inherit our stdout pipe, so the elevated script tees its transcript to a temp file we read
-/// back, and we exit with the script's `$LASTEXITCODE` (arrange scripts so pnputil runs last).
+/// Serializes driver operations, so two commands cannot both see "no device" and create one each.
 #[cfg(target_os = "windows")]
-fn elevated_ps(script: &str) -> Result<(bool, String), String> {
+static DRIVER_OP: Mutex<()> = Mutex::new(());
+
+/// Decision logic and PowerShell generation for the MTT VDD install. `pnputil /add-driver` only
+/// stages a package and binds existing devices. A root-enumerated driver has no device until
+/// something creates one, so the install also creates or re-enables the `Root\MttVDD` node.
+#[cfg(target_os = "windows")]
+mod driver_setup {
     use std::os::windows::process::CommandExt;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+    use weylus::virtual_display::elevate;
+
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let dir = std::env::temp_dir();
-    let stamp = std::process::id();
-    let ps1 = dir.join(format!("weylus-driver-{stamp}.ps1"));
-    let log = dir.join(format!("weylus-driver-{stamp}.log"));
-    let _ = std::fs::remove_file(&log);
+    const HARDWARE_ID: &str = r"Root\MttVDD";
+    const INF_NAME: &str = "mttvdd.inf";
+    const PIPE_PATH: &str = r"\\.\pipe\MTTVirtualDisplayPipe";
+    /// Success, ERROR_ALREADY_EXISTS, ERROR_NO_MORE_ITEMS (package already staged or up to date).
+    const DONE_CODES: [i32; 3] = [0, 183, 259];
+    /// ERROR_SUCCESS_REBOOT_INITIATED, ERROR_SUCCESS_REBOOT_REQUIRED.
+    const REBOOT_CODES: [i32; 2] = [1641, 3010];
+    const ERROR_PIPE_BUSY: i32 = 231;
+    const DN_STARTED: u32 = 0x8;
+    const PIPE_TIMEOUT: Duration = Duration::from_secs(15);
+    const PIPE_TIMEOUT_REBOOT: Duration = Duration::from_secs(3);
 
-    // Elevated script: run the caller's commands, tee everything (incl. stderr via *>&1) to $log,
-    // exit with the last native command's code.
-    let full = format!(
-        "$ErrorActionPreference='Continue'\n& {{\n{script}\n}} *>&1 | Tee-Object -FilePath \"{log}\"\nexit $LASTEXITCODE\n",
-        log = log.display()
-    );
-    std::fs::write(&ps1, full).map_err(|e| format!("failed to write elevation script: {e}"))?;
-
-    // Outer (non-elevated) launcher: Start-Process ... -Verb RunAs triggers the UAC prompt; the
-    // temp .ps1 avoids two-layer quoting. -WindowStyle Hidden keeps the elevated console invisible.
-    let outer = format!(
-        "$p = Start-Process powershell -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','{ps1}' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode",
-        ps1 = ps1.display()
-    );
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &outer])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("failed to launch elevated helper: {e}"))?;
-
-    let text = std::fs::read_to_string(&log).unwrap_or_default();
-    let _ = std::fs::remove_file(&ps1);
-    let _ = std::fs::remove_file(&log);
-
-    let ok = out.status.success();
-    if text.trim().is_empty() {
-        // Empty transcript almost always means the UAC prompt was declined (Start-Process throws).
-        let err = String::from_utf8_lossy(&out.stderr);
-        let msg = if err.trim().is_empty() {
-            "no output — the Windows elevation (UAC) prompt was likely declined.".to_string()
-        } else {
-            err.trim().to_string()
-        };
-        return Ok((ok, msg));
-    }
-    Ok((ok, text))
+    /// SetupAPI calls for the device node. PowerShell 5.1 compiles this with C# 5.
+    const SETUP_HELPER: &str = r#"Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class WeylusMttDevice {
+  [StructLayout(LayoutKind.Sequential)] struct DevInfo { public uint cbSize; public Guid ClassGuid; public uint DevInst; public IntPtr Reserved; }
+  const uint DIF_REMOVE = 0x05, DIF_REGISTERDEVICE = 0x19, SPDRP_HARDWAREID = 1, DICD_GENERATE_ID = 1, INSTALLFLAG_FORCE = 1;
+  static readonly IntPtr Invalid = new IntPtr(-1);
+  static Guid DisplayClass = new Guid("4d36e968-e325-11ce-bfc1-08002be10318");
+  [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr SetupDiGetClassDevsW(ref Guid g, string e, IntPtr h, uint f);
+  [DllImport("setupapi.dll", SetLastError = true)] static extern IntPtr SetupDiCreateDeviceInfoList(ref Guid g, IntPtr h);
+  [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool SetupDiCreateDeviceInfoW(IntPtr s, string name, ref Guid g, string desc, IntPtr h, uint f, ref DevInfo d);
+  [DllImport("setupapi.dll", SetLastError = true)] static extern bool SetupDiEnumDeviceInfo(IntPtr s, uint i, ref DevInfo d);
+  [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool SetupDiGetDeviceRegistryPropertyW(IntPtr s, ref DevInfo d, uint p, IntPtr t, byte[] b, uint n, out uint q);
+  [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool SetupDiSetDeviceRegistryPropertyW(IntPtr s, ref DevInfo d, uint p, byte[] b, uint n);
+  [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool SetupDiGetDeviceInstanceIdW(IntPtr s, ref DevInfo d, StringBuilder b, int n, out int q);
+  [DllImport("setupapi.dll", SetLastError = true)] static extern bool SetupDiCallClassInstaller(uint f, IntPtr s, ref DevInfo d);
+  [DllImport("setupapi.dll")] static extern bool SetupDiDestroyDeviceInfoList(IntPtr s);
+  [DllImport("cfgmgr32.dll")] static extern uint CM_Get_DevNode_Status(out uint st, out uint pr, uint inst, uint f);
+  [DllImport("newdev.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool UpdateDriverForPlugAndPlayDevicesW(IntPtr h, string id, string inf, uint f, out bool reboot);
+  static DevInfo NewInfo() { DevInfo d = new DevInfo(); d.cbSize = (uint)Marshal.SizeOf(typeof(DevInfo)); return d; }
+  static void Check(bool ok, string what) { if (!ok) { int e = Marshal.GetLastWin32Error(); throw new Win32Exception(e, what + " failed: " + new Win32Exception(e).Message); } }
+  static bool Matches(IntPtr s, ref DevInfo d, string id) {
+    byte[] b = new byte[2048]; uint q;
+    if (!SetupDiGetDeviceRegistryPropertyW(s, ref d, SPDRP_HARDWAREID, IntPtr.Zero, b, (uint)b.Length, out q)) return false;
+    foreach (string x in Encoding.Unicode.GetString(b, 0, (int)q).Split('\0')) if (string.Equals(x, id, StringComparison.OrdinalIgnoreCase)) return true;
+    return false;
+  }
+  static IntPtr OpenClass() { IntPtr s = SetupDiGetClassDevsW(ref DisplayClass, null, IntPtr.Zero, 0); Check(s != Invalid, "SetupDiGetClassDevs"); return s; }
+  public static string[] List(string id) {
+    List<string> r = new List<string>(); IntPtr s = OpenClass();
+    try {
+      DevInfo d = NewInfo();
+      for (uint i = 0; SetupDiEnumDeviceInfo(s, i, ref d); i++) {
+        if (!Matches(s, ref d, id)) continue;
+        StringBuilder sb = new StringBuilder(512); int n;
+        Check(SetupDiGetDeviceInstanceIdW(s, ref d, sb, sb.Capacity, out n), "SetupDiGetDeviceInstanceId");
+        uint st, pr; uint cr = CM_Get_DevNode_Status(out st, out pr, d.DevInst, 0);
+        r.Add("NODE|" + sb + "|" + cr + "|" + st + "|" + pr);
+      }
+    } finally { SetupDiDestroyDeviceInfoList(s); }
+    return r.ToArray();
+  }
+  public static bool Create(string id, string inf) {
+    IntPtr s = SetupDiCreateDeviceInfoList(ref DisplayClass, IntPtr.Zero); Check(s != Invalid, "SetupDiCreateDeviceInfoList");
+    try {
+      DevInfo d = NewInfo();
+      Check(SetupDiCreateDeviceInfoW(s, "Display", ref DisplayClass, null, IntPtr.Zero, DICD_GENERATE_ID, ref d), "SetupDiCreateDeviceInfo");
+      byte[] ids = Encoding.Unicode.GetBytes(id + "\0\0");
+      Check(SetupDiSetDeviceRegistryPropertyW(s, ref d, SPDRP_HARDWAREID, ids, (uint)ids.Length), "SetupDiSetDeviceRegistryProperty");
+      Check(SetupDiCallClassInstaller(DIF_REGISTERDEVICE, s, ref d), "DIF_REGISTERDEVICE");
+      bool reboot;
+      if (!UpdateDriverForPlugAndPlayDevicesW(IntPtr.Zero, id, inf, INSTALLFLAG_FORCE, out reboot)) {
+        int e = Marshal.GetLastWin32Error();
+        SetupDiCallClassInstaller(DIF_REMOVE, s, ref d);
+        throw new Win32Exception(e, "UpdateDriverForPlugAndPlayDevices failed: " + new Win32Exception(e).Message);
+      }
+      return reboot;
+    } finally { SetupDiDestroyDeviceInfoList(s); }
+  }
+  public static int Remove(string id) {
+    int removed = 0; IntPtr s = OpenClass();
+    try {
+      DevInfo d = NewInfo();
+      for (uint i = 0; SetupDiEnumDeviceInfo(s, i, ref d); i++) {
+        if (!Matches(s, ref d, id)) continue;
+        Check(SetupDiCallClassInstaller(DIF_REMOVE, s, ref d), "DIF_REMOVE");
+        removed++;
+      }
+    } finally { SetupDiDestroyDeviceInfoList(s); }
+    return removed;
+  }
 }
+'@
+"#;
 
-/// Build the elevated install script: stage the driver's `vdd_settings.xml` (a `pnputil`-only
-/// install skips the setup exe that normally creates `C:\VirtualDisplayDriver\`), grant
-/// Authenticated Users (SID `S-1-5-11`, locale-independent) Modify so a non-elevated Weylus can
-/// edit advertised modes, then add the driver. pnputil runs last so its exit code is returned.
-#[cfg(target_os = "windows")]
-fn install_script(inf: &std::path::Path, settings: &std::path::Path) -> String {
-    let mut s = String::from(
-        "$vddDir = 'C:\\VirtualDisplayDriver'\nNew-Item -ItemType Directory -Force -Path $vddDir | Out-Null\n",
-    );
-    if settings.exists() {
-        s.push_str(&format!(
-            "if (-not (Test-Path \"$vddDir\\vdd_settings.xml\")) {{ Copy-Item '{}' \"$vddDir\\vdd_settings.xml\" -Force }}\n",
-            settings.display()
-        ));
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) struct DeviceNode {
+        instance_id: String,
+        present: bool,
+        started: bool,
+        problem: u32,
     }
-    s.push_str("icacls $vddDir /grant '*S-1-5-11:(OI)(CI)M' | Out-Null\n");
-    s.push_str(&format!(
-        "pnputil /add-driver '{}' /install\n",
-        inf.display()
-    ));
-    s
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) enum DeviceAction {
+        Create,
+        Keep,
+        Enable(String),
+        /// Every node is absent, so these stale nodes are removed before one is created.
+        Recreate(Vec<String>),
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum ExitClass {
+        Done,
+        RebootRequired,
+        Cancelled,
+        Failed,
+    }
+
+    pub(super) fn classify_exit(code: Option<i32>) -> ExitClass {
+        match code {
+            Some(c) if DONE_CODES.contains(&c) => ExitClass::Done,
+            Some(c) if REBOOT_CODES.contains(&c) => ExitClass::RebootRequired,
+            Some(elevate::CANCELLED_CODE) => ExitClass::Cancelled,
+            _ => ExitClass::Failed,
+        }
+    }
+
+    /// Reuses any existing node, because a second node would add a second virtual adapter.
+    pub(super) fn plan_device(nodes: &[DeviceNode]) -> DeviceAction {
+        if nodes.iter().any(|n| n.started) {
+            return DeviceAction::Keep;
+        }
+        match nodes.iter().find(|n| n.present) {
+            Some(n) => DeviceAction::Enable(n.instance_id.clone()),
+            None if nodes.is_empty() => DeviceAction::Create,
+            None => DeviceAction::Recreate(nodes.iter().map(|n| n.instance_id.clone()).collect()),
+        }
+    }
+
+    /// Parses `NODE|id|configret|status|problem`. A malformed line is an error, because reading
+    /// it as "no device" would create a duplicate.
+    fn parse_nodes(text: &str) -> Result<Vec<DeviceNode>, String> {
+        text.lines()
+            .filter_map(|l| l.trim().strip_prefix("NODE|"))
+            .map(|l| {
+                let fields: Vec<&str> = l.split('|').collect();
+                let [id, cr, status, problem] = fields[..] else {
+                    return Err(format!("unreadable device state: {l}"));
+                };
+                let num = |v: &str| {
+                    v.parse::<u32>()
+                        .map_err(|_| format!("unreadable device state: {l}"))
+                };
+                let (cr, status, problem) = (num(cr)?, num(status)?, num(problem)?);
+                Ok(DeviceNode {
+                    instance_id: id.to_string(),
+                    present: cr == 0,
+                    started: cr == 0 && status & DN_STARTED != 0 && problem == 0,
+                    problem,
+                })
+            })
+            .collect()
+    }
+
+    /// Quotes a PowerShell literal. PowerShell also treats the curly quotes as delimiters.
+    fn ps_quote(value: &str) -> String {
+        let mut out = String::with_capacity(value.len() + 2);
+        out.push('\'');
+        for c in value.chars() {
+            if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+                out.push(c);
+            }
+            out.push(c);
+        }
+        out.push('\'');
+        out
+    }
+
+    fn ps_codes(codes: &[i32]) -> String {
+        let list: Vec<String> = codes.iter().map(i32::to_string).collect();
+        format!("@({})", list.join(","))
+    }
+
+    /// Builds the elevated install body: seed `vdd_settings.xml`, grant Authenticated Users
+    /// (SID `S-1-5-11`, locale-independent) Modify so a non-elevated Weylus can edit advertised
+    /// modes, stage the driver, then apply `action` to the device node.
+    pub(super) fn install_script(
+        inf: &Path,
+        settings: Option<&Path>,
+        action: &DeviceAction,
+    ) -> String {
+        let inf = ps_quote(&inf.display().to_string());
+        let id = ps_quote(HARDWARE_ID);
+        let done = ps_codes(&DONE_CODES);
+        let reboot = ps_codes(&REBOOT_CODES);
+        let mut s = String::from(
+            "$reboot = $false\n$vddDir = 'C:\\VirtualDisplayDriver'\nNew-Item -ItemType Directory -Force -Path $vddDir | Out-Null\n",
+        );
+        if let Some(settings) = settings {
+            s.push_str(&format!(
+                "if (-not (Test-Path \"$vddDir\\vdd_settings.xml\")) {{ Copy-Item {} \"$vddDir\\vdd_settings.xml\" -Force }}\n",
+                ps_quote(&settings.display().to_string())
+            ));
+        }
+        s.push_str("icacls $vddDir /grant '*S-1-5-11:(OI)(CI)M' | Out-Null\n");
+        s.push_str(&format!(
+            "pnputil /add-driver {inf} /install\n$addCode = $LASTEXITCODE\n\
+             if ({done} -notcontains $addCode -and {reboot} -notcontains $addCode) {{ $script:code = $addCode; return }}\n\
+             if ({reboot} -contains $addCode) {{ $reboot = $true }}\n"
+        ));
+        match action {
+            DeviceAction::Create | DeviceAction::Recreate(_) => {
+                if let DeviceAction::Recreate(stale) = action {
+                    // A failed removal stops the script, so a stale node is never joined by a second one.
+                    for instance in stale {
+                        s.push_str(&format!(
+                            "pnputil /remove-device {}\n$rmCode = $LASTEXITCODE\n\
+                             if ({done} -notcontains $rmCode -and {reboot} -notcontains $rmCode) {{ $script:code = $rmCode; return }}\n\
+                             if ({reboot} -contains $rmCode) {{ $reboot = $true }}\n",
+                            ps_quote(instance)
+                        ));
+                    }
+                }
+                s.push_str(SETUP_HELPER);
+                // The UAC prompt can sit open, so the state is read again right before creating.
+                s.push_str(&format!(
+                    "if ([WeylusMttDevice]::List({id}).Count -eq 0) {{ if ([WeylusMttDevice]::Create({id}, {inf})) {{ $reboot = $true }} }}\n"
+                ));
+            }
+            DeviceAction::Keep => s.push_str("Write-Output 'Device node already running.'\n"),
+            // Enable-PnpDevice handles the disabled root node that `pnputil /enable-device`
+            // rejects with 1167. A failure here surfaces through the pipe check.
+            DeviceAction::Enable(instance) => s.push_str(&format!(
+                "Enable-PnpDevice -InstanceId {} -Confirm:$false\n",
+                ps_quote(instance)
+            )),
+        }
+        s.push_str("$script:code = if ($reboot) { 3010 } else { 0 }\n");
+        s
+    }
+
+    /// Removes every device node first, then the driver packages, so no node keeps a package busy.
+    pub(super) fn uninstall_script(oems: &[String]) -> String {
+        let quoted: Vec<String> = oems.iter().map(|o| ps_quote(o)).collect();
+        format!(
+            "{helper}$reboot = $false\n$failed = 0\n\
+             $removed = [WeylusMttDevice]::Remove({id})\n\
+             Write-Output \"Removed $removed device node(s).\"\n\
+             foreach ($oem in @({list})) {{\n\
+             pnputil /delete-driver $oem /uninstall /force\n\
+             $c = $LASTEXITCODE\n\
+             if ({reboot} -contains $c) {{ $reboot = $true }} elseif ({done} -notcontains $c) {{ $failed = $c }}\n\
+             }}\n\
+             $script:code = if ($failed -ne 0) {{ $failed }} elseif ($reboot) {{ 3010 }} else {{ 0 }}\n",
+            helper = SETUP_HELPER,
+            id = ps_quote(HARDWARE_ID),
+            list = quoted.join(","),
+            reboot = ps_codes(&REBOOT_CODES),
+            done = ps_codes(&DONE_CODES),
+        )
+    }
+
+    /// Windows PowerShell 5.1 reads a BOM-less script as ANSI, which corrupts non-ASCII paths.
+    fn write_ps1(path: &Path, script: &str) -> Result<(), String> {
+        std::fs::write(path, format!("\u{FEFF}{script}"))
+            .map_err(|e| format!("failed to write elevation script: {e}"))
+    }
+
+    /// Reads the device nodes without elevation. An error means the state is unknown, and the
+    /// caller must not create a node.
+    pub(super) fn query_nodes() -> Result<Vec<DeviceNode>, String> {
+        let ps1 =
+            std::env::temp_dir().join(format!("weylus-driver-query-{}.ps1", std::process::id()));
+        let script = format!(
+            "$ErrorActionPreference='Stop'\n{SETUP_HELPER}[WeylusMttDevice]::List({})\n",
+            ps_quote(HARDWARE_ID)
+        );
+        write_ps1(&ps1, &script)?;
+        let out = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&ps1)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let _ = std::fs::remove_file(&ps1);
+        let out = out.map_err(|e| format!("failed to query the display device: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "failed to query the display device: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        parse_nodes(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    /// Runs a PowerShell `script` **elevated** (UAC prompt), returning `(exit_code, output)`.
+    ///
+    /// Driver (un)install needs admin. Rather than force the whole tray agent to run elevated,
+    /// which would nag UAC on every launch and break the Run-key launch-on-login the app offers,
+    /// only this operation elevates via ShellExecute "runas". An elevated child can't inherit our
+    /// stdout pipe, so the script writes its transcript to a log we read back. `elevate::run` runs
+    /// only the exact script bytes Weylus wrote.
+    pub(super) fn elevated_ps(script: &str) -> Result<(Option<i32>, String), String> {
+        let r = elevate::run(script)?;
+        Ok((r.code, r.output))
+    }
+
+    /// True once the driver's control pipe opens. A busy pipe exists, so it counts as open.
+    fn pipe_opens(timeout: Duration) -> bool {
+        let start = Instant::now();
+        loop {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(PIPE_PATH)
+            {
+                Ok(_) => return true,
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => return true,
+                Err(_) if start.elapsed() >= timeout => return false,
+                Err(_) => std::thread::sleep(Duration::from_millis(200)),
+            }
+        }
+    }
+
+    pub(super) fn wait_for_pipe(class: ExitClass) -> bool {
+        match class {
+            ExitClass::Done => pipe_opens(PIPE_TIMEOUT),
+            ExitClass::RebootRequired => pipe_opens(PIPE_TIMEOUT_REBOOT),
+            ExitClass::Cancelled | ExitClass::Failed => false,
+        }
+    }
+
+    fn describe_nodes(nodes: &[DeviceNode]) -> String {
+        if nodes.is_empty() {
+            return format!("no {HARDWARE_ID} device exists");
+        }
+        let states: Vec<String> = nodes
+            .iter()
+            .map(|n| match (n.started, n.present) {
+                (true, _) => format!("{}: started", n.instance_id),
+                (false, true) => format!("{}: Device Manager code {}", n.instance_id, n.problem),
+                (false, false) => format!("{}: not present", n.instance_id),
+            })
+            .collect();
+        states.join(", ")
+    }
+
+    pub(super) fn install_report(
+        class: ExitClass,
+        pipe_ready: bool,
+        nodes: &[DeviceNode],
+        output: &str,
+    ) -> Result<String, String> {
+        match class {
+            ExitClass::Cancelled => Err(format!(
+                "Driver install cancelled: the Windows elevation (UAC) prompt was declined.\n{output}"
+            )),
+            ExitClass::Failed => Err(format!("Driver install failed:\n{output}")),
+            _ if pipe_ready => Ok(format!("Virtual display driver is running.\n{output}")),
+            ExitClass::RebootRequired => Ok(format!(
+                "Driver installed. Restart Windows to start the virtual display.\n{output}"
+            )),
+            ExitClass::Done => Err(format!(
+                "Driver installed, but the virtual display did not start ({}). Its control pipe did not open.\n{output}",
+                describe_nodes(nodes)
+            )),
+        }
+    }
+
+    pub(super) fn uninstall_report(
+        class: ExitClass,
+        remaining: &[DeviceNode],
+        output: &str,
+    ) -> Result<String, String> {
+        match class {
+            ExitClass::Cancelled => Err(format!(
+                "Driver uninstall cancelled: the Windows elevation (UAC) prompt was declined.\n{output}"
+            )),
+            ExitClass::Failed => Err(format!("Driver uninstall failed:\n{output}")),
+            ExitClass::RebootRequired => Ok(format!(
+                "Driver uninstalled. Restart Windows to finish removing it.\n{output}"
+            )),
+            ExitClass::Done if remaining.is_empty() => {
+                Ok(format!("Driver uninstalled.\n{output}"))
+            }
+            ExitClass::Done => Err(format!(
+                "Driver package removed, but the device remains ({}).\n{output}",
+                describe_nodes(remaining)
+            )),
+        }
+    }
+
+    /// Returns every `oemNN.inf` whose original name is the MTT VDD INF. Matching whole tokens
+    /// keeps this locale-independent and stops it from deleting another vendor's package.
+    pub(super) fn find_oem_infs(list: &str) -> Vec<String> {
+        let list = list.replace("\r\n", "\n");
+        list.split("\n\n")
+            .filter(|block| {
+                block
+                    .split_whitespace()
+                    .any(|t| t.eq_ignore_ascii_case(INF_NAME))
+            })
+            .filter_map(|block| block.split_whitespace().find(|t| is_oem_inf(t)))
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn is_oem_inf(token: &str) -> bool {
+        let lower = token.to_ascii_lowercase();
+        lower
+            .strip_prefix("oem")
+            .and_then(|r| r.strip_suffix(".inf"))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::path::PathBuf;
+
+        fn node(id: &str, present: bool, started: bool, problem: u32) -> DeviceNode {
+            DeviceNode {
+                instance_id: id.into(),
+                present,
+                started,
+                problem,
+            }
+        }
+
+        #[test]
+        fn exit_codes_map_to_outcomes() {
+            for c in [0, 183, 259] {
+                assert_eq!(classify_exit(Some(c)), ExitClass::Done);
+            }
+            for c in [1641, 3010] {
+                assert_eq!(classify_exit(Some(c)), ExitClass::RebootRequired);
+            }
+            assert_eq!(classify_exit(Some(1223)), ExitClass::Cancelled);
+            assert_eq!(classify_exit(Some(5)), ExitClass::Failed);
+            assert_eq!(classify_exit(None), ExitClass::Failed);
+        }
+
+        #[test]
+        fn parses_observed_disabled_and_started_states() {
+            let nodes = parse_nodes(
+                "noise\r\nNODE|ROOT\\DISPLAY\\0000|0|25175041|22\r\nNODE|ROOT\\DISPLAY\\0001|0|25174026|0\r\n",
+            )
+            .unwrap();
+            assert_eq!(nodes[0], node(r"ROOT\DISPLAY\0000", true, false, 22));
+            assert_eq!(nodes[1], node(r"ROOT\DISPLAY\0001", true, true, 0));
+            assert!(parse_nodes("NODE|broken").is_err());
+        }
+
+        #[test]
+        fn device_plan_never_duplicates_a_node() {
+            assert_eq!(plan_device(&[]), DeviceAction::Create);
+            let disabled = node(r"ROOT\DISPLAY\0000", true, false, 22);
+            assert_eq!(
+                plan_device(std::slice::from_ref(&disabled)),
+                DeviceAction::Enable(r"ROOT\DISPLAY\0000".into())
+            );
+            let running = node(r"ROOT\DISPLAY\0001", true, true, 0);
+            assert_eq!(plan_device(&[disabled, running]), DeviceAction::Keep);
+            let phantom = node(r"ROOT\DISPLAY\0002", false, false, 0);
+            assert_eq!(
+                plan_device(std::slice::from_ref(&phantom)),
+                DeviceAction::Recreate(vec![r"ROOT\DISPLAY\0002".into()])
+            );
+            let phantom2 = node(r"ROOT\DISPLAY\0004", false, false, 0);
+            assert_eq!(
+                plan_device(&[phantom.clone(), phantom2]),
+                DeviceAction::Recreate(vec![
+                    r"ROOT\DISPLAY\0002".into(),
+                    r"ROOT\DISPLAY\0004".into()
+                ])
+            );
+            let present = node(r"ROOT\DISPLAY\0003", true, false, 22);
+            assert_eq!(
+                plan_device(&[phantom, present]),
+                DeviceAction::Enable(r"ROOT\DISPLAY\0003".into())
+            );
+        }
+
+        #[test]
+        fn quoting_doubles_every_single_quote_form() {
+            assert_eq!(ps_quote("C:\\O'Neil"), "'C:\\O''Neil'");
+            assert_eq!(ps_quote("a\u{2019}b"), "'a\u{2019}\u{2019}b'");
+        }
+
+        #[test]
+        fn install_script_applies_only_the_planned_action() {
+            let inf = Path::new(r"C:\Program Files\W'y\mttvdd.inf");
+            let create = install_script(inf, None, &DeviceAction::Create);
+            assert!(create.contains(r"pnputil /add-driver 'C:\Program Files\W''y\mttvdd.inf'"));
+            assert!(create.contains("[WeylusMttDevice]::Create("));
+            assert!(!create.contains("Enable-PnpDevice"));
+
+            let enable = install_script(
+                inf,
+                None,
+                &DeviceAction::Enable(r"ROOT\DISPLAY\0000".into()),
+            );
+            assert!(enable.contains(r"Enable-PnpDevice -InstanceId 'ROOT\DISPLAY\0000'"));
+            assert!(!enable.contains("::Create("));
+
+            let keep = install_script(inf, None, &DeviceAction::Keep);
+            assert!(!keep.contains("::Create(") && !keep.contains("Enable-PnpDevice"));
+        }
+
+        #[test]
+        fn recreate_script_removes_stale_nodes_before_creating_once() {
+            let inf = Path::new(r"C:\x.inf");
+            let ids = vec![r"ROOT\DISPLAY\0002".to_string(), r"ROOT\D'1".to_string()];
+            let s = install_script(inf, None, &DeviceAction::Recreate(ids));
+            let first = s
+                .find(r"pnputil /remove-device 'ROOT\DISPLAY\0002'")
+                .unwrap();
+            let second = s.find(r"pnputil /remove-device 'ROOT\D''1'").unwrap();
+            let list = s.find("::List(").unwrap();
+            assert!(first < second && second < list);
+            assert!(s.find("$script:code = $rmCode; return").unwrap() < list);
+            assert_eq!(s.matches("::Create(").count(), 1);
+            assert!(!s.contains("Enable-PnpDevice"));
+            assert!(!install_script(inf, None, &DeviceAction::Create).contains("remove-device"));
+        }
+
+        #[test]
+        fn generated_scripts_parse_in_windows_powershell() {
+            let dir = std::env::temp_dir();
+            let log = dir.join("weylus parse test.log");
+            let inf = PathBuf::from(r"C:\Program Files\W'y\mttvdd.inf");
+            let settings = PathBuf::from(r"C:\Program Files\W'y\vdd_settings.xml");
+            let bodies = [
+                install_script(&inf, Some(&settings), &DeviceAction::Create),
+                install_script(
+                    &inf,
+                    None,
+                    &DeviceAction::Enable(r"ROOT\DISPLAY\0000".into()),
+                ),
+                install_script(&inf, None, &DeviceAction::Keep),
+                install_script(
+                    &inf,
+                    None,
+                    &DeviceAction::Recreate(vec![r"ROOT\DISPLAY\0002".into(), "R'1".into()]),
+                ),
+                uninstall_script(&["oem27.inf".to_string()]),
+                uninstall_script(&[]),
+            ];
+            for (i, body) in bodies.iter().enumerate() {
+                let path = dir.join(format!("weylus-parse-test-{}-{i}.ps1", std::process::id()));
+                write_ps1(&path, &elevate::wrapper(body, &log)).unwrap();
+                let check = format!(
+                    "$e=$null;$t=$null;[void][System.Management.Automation.Language.Parser]::ParseFile({},[ref]$t,[ref]$e);$e|%{{$_.Message}};exit $e.Count",
+                    ps_quote(&path.display().to_string())
+                );
+                let out = std::process::Command::new("powershell")
+                    .args(["-NoProfile", "-NonInteractive", "-Command", &check])
+                    .output()
+                    .unwrap();
+                let _ = std::fs::remove_file(&path);
+                assert!(
+                    out.status.success(),
+                    "script {i}: {}",
+                    String::from_utf8_lossy(&out.stdout)
+                );
+            }
+        }
+
+        #[test]
+        fn reports_require_a_verified_device() {
+            let disabled = [node(r"ROOT\DISPLAY\0000", true, false, 22)];
+            assert!(install_report(ExitClass::Done, true, &disabled, "").is_ok());
+            let err = install_report(ExitClass::Done, false, &disabled, "").unwrap_err();
+            assert!(err.contains("code 22"));
+            assert!(install_report(ExitClass::RebootRequired, false, &disabled, "").is_ok());
+            assert!(install_report(ExitClass::Cancelled, true, &disabled, "").is_err());
+            assert!(uninstall_report(ExitClass::Done, &disabled, "").is_err());
+            assert!(uninstall_report(ExitClass::Done, &[], "").is_ok());
+        }
+
+        #[test]
+        fn finds_only_mtt_packages_from_real_output() {
+            let list = "Microsoft PnP Utility\r\n\r\nPublished Name:     oem27.inf\r\nOriginal Name:      mttvdd.inf\r\nProvider Name:      MikeTheTech\r\n\r\nPublished Name:     oem3.inf\r\nOriginal Name:      nvdisplay.inf\r\nProvider Name:      NVIDIA\r\n\r\nNom publi\u{e9} :     oem40.inf\r\nNom d'origine :     MttVDD.inf\r\n";
+            assert_eq!(find_oem_infs(list), ["oem27.inf", "oem40.inf"]);
+        }
+
+        /// Reads this machine's device state. Run with `--ignored`.
+        #[test]
+        #[ignore]
+        fn live_query_is_read_only() {
+            let nodes = query_nodes().unwrap();
+            println!("{nodes:?} => {:?}", plan_device(&nodes));
+        }
+    }
 }
 
 #[tauri::command]
 #[cfg(target_os = "windows")]
-pub fn install_driver(app: AppHandle) -> Result<String, String> {
+pub async fn install_driver(app: AppHandle) -> Result<String, String> {
+    blocking(move || install_driver_blocking(app)).await
+}
+
+#[cfg(target_os = "windows")]
+fn install_driver_blocking(app: AppHandle) -> Result<String, String> {
+    let _op = DRIVER_OP.lock().unwrap_or_else(|e| e.into_inner());
     let dir = app
         .path()
         .resolve("resources/driver", BaseDirectory::Resource)
@@ -486,14 +1044,18 @@ pub fn install_driver(app: AppHandle) -> Result<String, String> {
         .ok_or("Bundled driver not found (no .inf in resources/driver).")?;
 
     let settings = dir.join("vdd_settings.xml");
-    let (ok, output) = elevated_ps(&install_script(&inf, &settings))?;
-    if ok {
-        Ok(format!("Driver installed:\n{output}"))
-    } else {
-        Err(format!(
-            "Driver install failed (or the elevation prompt was declined):\n{output}"
-        ))
-    }
+    let action = driver_setup::plan_device(&driver_setup::query_nodes()?);
+    let script = driver_setup::install_script(
+        &inf,
+        settings.exists().then_some(settings.as_path()),
+        &action,
+    );
+    let (code, output) = driver_setup::elevated_ps(&script)?;
+    let class = driver_setup::classify_exit(code);
+    let pipe_ready = driver_setup::wait_for_pipe(class);
+    // The node list only enriches the failure message, so a failed query must not hide the result.
+    let nodes = driver_setup::query_nodes().unwrap_or_default();
+    driver_setup::install_report(class, pipe_ready, &nodes, &output)
 }
 
 #[tauri::command]
@@ -504,52 +1066,22 @@ pub fn install_driver(_app: AppHandle) -> Result<String, String> {
 
 #[tauri::command]
 #[cfg(target_os = "windows")]
-pub fn uninstall_driver() -> Result<String, String> {
-    let (_, list) = pnputil(&["/enum-drivers"])?;
-    // ponytail: match the virtual-display-rs driver block by an identity substring, then
-    // read its untranslated "oemNN.inf" value (locale-robust — only the block *labels* are
-    // localized, not the oem token). TEST SESSION TODO: (1) confirm which of these needles
-    // actually appears in real `pnputil /enum-drivers` output; (2) pnputil emits the console
-    // OEM codepage, not UTF-8, so `from_utf8_lossy` may mangle non-ASCII on localized Windows —
-    // prefer matching an ASCII-only field (provider/original-name) or decode the codepage.
-    // Match the MTT VDD driver we ship (MttVDD.inf). The bare substring "MTT" is intentionally
-    // NOT a needle — it substring-matches unrelated OEM drivers and could delete the wrong one.
-    let oem = find_oem_inf(
-        &list,
-        &["MttVDD", "VirtualDisplayDriver", "Virtual Display Driver"],
-    );
-    let Some(oem) = oem else {
-        return Ok("Driver not installed.".into());
-    };
-    // `oem` is an "oemNN.inf" token (no spaces/quotes) — safe to interpolate.
-    let (ok, output) = elevated_ps(&format!("pnputil /delete-driver {oem} /uninstall /force\n"))?;
-    if ok {
-        Ok(format!("Driver uninstalled ({oem}):\n{output}"))
-    } else {
-        Err(format!(
-            "Driver uninstall failed (or the elevation prompt was declined):\n{output}"
-        ))
-    }
+pub async fn uninstall_driver() -> Result<String, String> {
+    blocking(uninstall_driver_blocking).await
 }
 
-/// Parse `pnputil /enum-drivers` output for the `oemNN.inf` whose block contains
-/// any of `needles`. Blocks are separated by blank lines; the published name line
-/// reads e.g. "Published Name: oem12.inf".
 #[cfg(target_os = "windows")]
-fn find_oem_inf(list: &str, needles: &[&str]) -> Option<String> {
-    for block in list.split("\r\n\r\n").flat_map(|b| b.split("\n\n")) {
-        if needles.iter().any(|n| block.contains(n)) {
-            for line in block.lines() {
-                if let Some((_, name)) = line.split_once(':') {
-                    let name = name.trim();
-                    if name.to_ascii_lowercase().ends_with(".inf") && name.starts_with("oem") {
-                        return Some(name.to_string());
-                    }
-                }
-            }
-        }
+fn uninstall_driver_blocking() -> Result<String, String> {
+    let _op = DRIVER_OP.lock().unwrap_or_else(|e| e.into_inner());
+    let (_, list) = pnputil(&["/enum-drivers"])?;
+    let oems = driver_setup::find_oem_infs(&list);
+    if oems.is_empty() && driver_setup::query_nodes()?.is_empty() {
+        return Ok("Driver not installed.".into());
     }
-    None
+    let (code, output) = driver_setup::elevated_ps(&driver_setup::uninstall_script(&oems))?;
+    let class = driver_setup::classify_exit(code);
+    let remaining = driver_setup::query_nodes()?;
+    driver_setup::uninstall_report(class, &remaining, &output)
 }
 
 #[tauri::command]
@@ -639,4 +1171,18 @@ pub fn list_monitors() -> Vec<MonitorInfo> {
 #[cfg(not(target_os = "windows"))]
 pub fn list_monitors() -> Vec<MonitorInfo> {
     vec![]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::blocking;
+
+    #[test]
+    fn blocking_passes_results_and_reports_a_panic_as_an_error() {
+        let ok = tauri::async_runtime::block_on(blocking(|| Ok::<_, String>(7)));
+        assert_eq!(ok, Ok(7));
+        let err =
+            tauri::async_runtime::block_on(blocking(|| -> Result<(), String> { panic!("x") }));
+        assert!(err.unwrap_err().starts_with("background task failed"));
+    }
 }

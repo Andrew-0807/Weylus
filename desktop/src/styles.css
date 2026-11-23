@@ -25,9 +25,8 @@
   --warn: #ef9d16;
   --err: #f0433c;
 
-  /* soft accent-tinted scrim behind the glass sheet */
-  --scrim: radial-gradient(120% 90% at 50% 0%, rgba(47, 107, 255, 0.14), transparent 60%),
-    linear-gradient(160deg, #eef1f7, #dfe4ee);
+  /* opaque window surface */
+  --surface: #eef1f7;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -47,8 +46,7 @@
     --warn: #ffb23d;
     --err: #ff5b52;
 
-    --scrim: radial-gradient(120% 90% at 50% 0%, rgba(47, 107, 255, 0.18), transparent 60%),
-      linear-gradient(160deg, #0e1017, #05060a);
+    --surface: #0e1017;
   }
 }
 
@@ -62,23 +60,9 @@
 
 html, body, #root { height: 100%; margin: 0; overflow: hidden; }
 
-/* The sheet is a fixed-width Control Center card, not a stretch-to-fill layout:
-   center it so maximizing/fullscreen keeps a ~460px dashboard instead of
-   ballooning rows edge-to-edge, and cap it to the padded viewport height so a
-   short window scrolls inside the sheet rather than clipping. */
-#root {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 12px;
-  box-sizing: border-box;
-}
-
 body {
-  /* Transparent window: the OS composites the glass over the desktop. The
-     scrim gives the sheet something to frost against when there is no live
-     video behind it (unlike the tablet client, which frosts over the stream). */
-  background: var(--scrim);
+  /* The Tauri window is transparent, so this fill makes the window the surface. */
+  background: var(--surface);
   color: var(--fg);
   font-family: "Geist", system-ui, -apple-system, "Segoe UI", sans-serif;
   -webkit-font-smoothing: antialiased;
@@ -108,7 +92,7 @@ body {
 ::-webkit-scrollbar-thumb:hover { background-color: var(--fg-secondary); }
 ::-webkit-scrollbar-corner { background: transparent; }
 
-/* iOS spring for the one authored moment — the sheet springs in. */
+/* iOS spring for the one authored moment: Settings opening. */
 @keyframes sheet-in {
   from { opacity: 0; transform: translateY(14px) scale(0.985); }
   to { opacity: 1; transform: none; }

@@ -11,7 +11,9 @@ fn main() {
     use std::{thread::sleep, time::Duration};
     use weylus::virtual_display::{self, VirtualDisplayConfig, VirtualDisplayResult};
 
-    tracing_subscriber::fmt().with_max_level(tracing::Level::DEBUG).init();
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .init();
 
     // Same call main.rs makes. Without it DXGI DesktopCoordinates come back DPI-scaled, so a
     // 3200×1440 virtual display reads as 1600×720 and every assertion below fails on a lie.
@@ -67,7 +69,10 @@ fn main() {
         .filter(|v| !before.contains(v))
         .collect();
     let junk: Vec<_> = added.iter().filter(|v| *v % 8 != 0).collect();
-    assert!(junk.is_empty(), "fractional modes added to {settings}: {junk:?}");
+    assert!(
+        junk.is_empty(),
+        "fractional modes added to {settings}: {junk:?}"
+    );
     println!("vdd_settings.xml: added {added:?} — all multiples of 8");
 
     if !was_enabled {

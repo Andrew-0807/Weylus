@@ -115,7 +115,7 @@ export function ProfileEditor(props: { device: DeviceInfo }) {
         </div>
       </Row>
 
-      <div class="flex flex-col gap-1.5 px-3 py-2.5">
+      <div class="flex flex-col gap-1.5 py-2.5">
         <span class="text-sm text-fg">Source</span>
         <Segmented value={profile().source} options={SOURCES} onChange={(v) => patch({ source: v })} />
       </div>
@@ -123,7 +123,7 @@ export function ProfileEditor(props: { device: DeviceInfo }) {
       <Show when={profile().source === "primary" && monitors().length > 0}>
         <Row label="Target monitor" sub="select which physical display to mirror">
           <select
-            class="rounded-small bg-well px-2 py-1 text-sm text-fg"
+            class="max-w-full rounded-small bg-well px-2 py-1 text-sm text-fg"
             value={profile().monitor ?? (monitors()[0]?.id || "DISPLAY1")}
             onChange={(e) => patch({ monitor: e.currentTarget.value })}
           >
@@ -138,7 +138,7 @@ export function ProfileEditor(props: { device: DeviceInfo }) {
         </Row>
       </Show>
 
-      <div class="flex flex-col gap-1.5 px-3 py-2.5">
+      <div class="flex flex-col gap-1.5 py-2.5">
         <span class="text-sm text-fg">Input</span>
         <Segmented value={profile().input} options={INPUTS} onChange={(v) => patch({ input: v })} />
       </div>
@@ -175,7 +175,7 @@ export function ProfileEditor(props: { device: DeviceInfo }) {
         />
       </Row>
 
-      <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
+      <div class="flex flex-wrap items-center justify-between gap-2 py-2.5">
         <Button variant="ghost" onClick={saveAsCustom}>
           <Show when={customSaved()} fallback="Save as Custom preset">
             Custom preset saved ✓

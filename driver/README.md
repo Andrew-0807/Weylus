@@ -15,19 +15,24 @@ ships signed prebuilt binaries, so Weylus reuses it and supports **custom modes*
 
 ## Install
 
-The desktop panel installs it for you: **Settings → Install driver**. That copies the bundled
-`MttVDD.inf`/`.cat`/`.dll` (staged into the installer under `resources/driver/`), seeds
-`C:\VirtualDisplayDriver\vdd_settings.xml`, and runs `pnputil /add-driver` **elevated** (a UAC
-prompt appears — the tray agent itself stays non-elevated). Manual equivalent:
+To install the driver, open the desktop panel and select **Settings → Install driver**. After one
+UAC prompt, the elevated step:
 
-```
-pnputil /add-driver <path>\MttVDD.inf /install
-```
+1. Seeds `C:\VirtualDisplayDriver\vdd_settings.xml`.
+2. Stages the bundled `MttVDD.inf`/`.cat`/`.dll` with `pnputil /add-driver /install`.
+3. Applies one device action to hardware ID `Root\MttVDD`: keeps a started node, enables a stopped
+   node, or creates a node when none exists. It never creates a second node.
 
-> Requires the Microsoft Visual C++ Redistributable (the driver DLL links against it).
+The panel reports success only after `\\.\pipe\MTTVirtualDisplayPipe` opens, or asks you to restart
+Windows when PnP requires it. **Uninstall** removes the device node, then the driver package.
 
-The virtual monitor then appears automatically in the tablet's capture dropdown via the existing
-capturable path — no other setup.
+`pnputil /add-driver` alone is not a complete manual install, because it never creates the
+root-enumerated device.
+
+The driver DLL imports the Universal CRT (`api-ms-win-crt-*`), which Windows 10 and later include.
+It does not import `vcruntime140` or `msvcp140`, so it needs no Visual C++ Redistributable.
+
+The virtual monitor appears in the tablet's capture dropdown through the capturable path.
 
 ## How Weylus talks to it
 
