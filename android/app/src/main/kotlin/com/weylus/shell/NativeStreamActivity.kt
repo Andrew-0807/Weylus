@@ -127,6 +127,7 @@ class NativeStreamActivity : Activity() {
     private var wsUrl = ""
     private var reconnectDelayMs = 500L
     private var stopping = false
+    private val idleWatcher = IdleWatcher { idle -> PerfMode.apply(this, idle) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -164,6 +165,7 @@ class NativeStreamActivity : Activity() {
         // REUSE the WebView shell's exact perf flags — they matter for the fps target.
         setupWindowFlags()
         PerfMode.apply(this)
+        idleWatcher.start()
         powerSaveReceiver = PerfMode.watchPowerSave(this) { }
 
         // Launcher start has no `url` extra: reuse the address MainActivity remembered, else hand
@@ -545,10 +547,16 @@ class NativeStreamActivity : Activity() {
         super.onDestroy()
         stopping = true
         handler.removeCallbacksAndMessages(null)
+        idleWatcher.stop()
         powerSaveReceiver?.let { runCatching { unregisterReceiver(it) } }
         powerSaveReceiver = null
         ws?.close(1000, null)
         decoder?.release()
+    }
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        idleWatcher.touch()
     }
 
     // --- host URL -> ws URL -------------------------------------------------

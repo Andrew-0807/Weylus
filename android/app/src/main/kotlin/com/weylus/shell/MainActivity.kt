@@ -36,6 +36,7 @@ class MainActivity : Activity() {
     private var reloadDelayMs = 500L
     private val maxReloadDelayMs = 5000L
     private var isInitialPageLoaded = false
+    private val idleWatcher = IdleWatcher { idle -> PerfMode.apply(this, idle) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -58,6 +59,7 @@ class MainActivity : Activity() {
 
         setupWindowFlags()
         PerfMode.apply(this)
+        idleWatcher.start()
         // Battery saver is toggled from the shade, which never resumes us — watch the broadcast
         // and push the new state into the web client so the stream drops too, not just the panel.
         powerSaveReceiver = PerfMode.watchPowerSave(this) { saving -> pushBatterySaver(saving) }
@@ -94,8 +96,14 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        idleWatcher.stop()
         powerSaveReceiver?.let { runCatching { unregisterReceiver(it) } }
         powerSaveReceiver = null
+    }
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        idleWatcher.touch()
     }
 
     /**

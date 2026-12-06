@@ -32,18 +32,23 @@ object PerfMode {
     fun isPowerSaving(context: Context): Boolean =
         (context.getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isPowerSaveMode ?: false
 
-    /** Apply (or withdraw) the perf hints for the current battery-saver state. Idempotent. */
-    fun apply(activity: Activity) {
+    /**
+     * Apply (or withdraw) the perf hints for the current battery-saver + idle state. Idempotent.
+     * Idle uses the same drop-the-pin path as battery saver: nobody has touched the tablet in
+     * [IdleWatcher]'s window, so there is no reason to hold the panel at its fastest mode.
+     */
+    fun apply(activity: Activity, idle: Boolean = false) {
         val saving = isPowerSaving(activity)
+        val fastest = !saving && !idle
         try {
-            activity.window.setSustainedPerformanceMode(!saving)
+            activity.window.setSustainedPerformanceMode(fastest)
         } catch (e: Exception) {
             e.printStackTrace()
         }
-        setRefreshRate(activity, fastest = !saving)
+        setRefreshRate(activity, fastest = fastest)
         Log.i(
             TAG,
-            "power_save=$saving sustained=${!saving} " +
+            "power_save=$saving idle=$idle sustained=$fastest " +
                 "modeId=${activity.window.attributes.preferredDisplayModeId} " +
                 "refresh=${activity.window.attributes.preferredRefreshRate}"
         )
