@@ -47,6 +47,28 @@ pub struct VideoConfig {
     pub letterbox: bool,
 }
 
+impl VideoConfig {
+    /// Whether the mode is inside the range the virtual display and encoder accept.
+    pub fn is_valid(&self) -> bool {
+        (640..=4096).contains(&self.width)
+            && (480..=2160).contains(&self.height)
+            && (1..=244).contains(&self.fps)
+    }
+}
+
+/// Settings a connected tablet changed from its in-app panel.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ClientSettings {
+    pub serial: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub input: Input,
+    pub source: Source,
+    #[serde(default)]
+    pub monitor: Option<String>,
+}
+
 impl Default for VideoConfig {
     /// The BUILD-SPEC quality bar (D5): 2560x1440 @ 90 fps, letterboxed.
     fn default() -> Self {
@@ -123,6 +145,32 @@ impl Profile {
             Input::None => "display",
             _ => "drawing",
         }
+    }
+
+    /// This profile with a tablet's settings applied, or `None` when the mode is out of range.
+    /// A headless profile stays headless when the tablet selects the virtual display.
+    pub fn with_client_settings(&self, s: &ClientSettings) -> Option<Self> {
+        let video = VideoConfig {
+            width: s.width,
+            height: s.height,
+            fps: s.fps,
+            ..self.video
+        };
+        if !video.is_valid() {
+            return None;
+        }
+        let source = match (self.source, s.source) {
+            (Source::VirtualSole, Source::Virtual) => Source::VirtualSole,
+            (_, source) => source,
+        };
+        Some(Self {
+            source,
+            input: s.input,
+            video,
+            monitor: (source == Source::Primary)
+                .then(|| s.monitor.clone())
+                .flatten(),
+        })
     }
 }
 
@@ -228,6 +276,51 @@ fn sanitize_serial(serial: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_settings_patch_a_profile_within_limits() {
+        let settings = ClientSettings {
+            serial: "tablet".into(),
+            width: 2040,
+            height: 1440,
+            fps: 120,
+            input: Input::Pointer,
+            source: Source::Virtual,
+            monitor: Some("DISPLAY1".into()),
+        };
+        let patched = Profile::mini_pc().with_client_settings(&settings).unwrap();
+        assert_eq!(patched.source, Source::VirtualSole);
+        assert_eq!(patched.input, Input::Pointer);
+        assert_eq!((patched.video.width, patched.video.fps), (2040, 120));
+        assert!(patched.video.letterbox);
+        assert_eq!(patched.monitor, None);
+
+        let primary = ClientSettings {
+            source: Source::Primary,
+            ..settings.clone()
+        };
+        let patched = Profile::second_display()
+            .with_client_settings(&primary)
+            .unwrap();
+        assert_eq!(patched.monitor.as_deref(), Some("DISPLAY1"));
+
+        for bad in [
+            ClientSettings {
+                width: 20,
+                ..settings.clone()
+            },
+            ClientSettings {
+                height: 4000,
+                ..settings.clone()
+            },
+            ClientSettings {
+                fps: 0,
+                ..settings.clone()
+            },
+        ] {
+            assert!(Profile::drawing().with_client_settings(&bad).is_none());
+        }
+    }
 
     #[test]
     fn source_serializes_kebab_case() {

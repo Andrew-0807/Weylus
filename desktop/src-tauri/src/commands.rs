@@ -13,13 +13,14 @@ use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use tauri::path::BaseDirectory;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
 
 use weylus::config::{self, Config};
 use weylus::profile::{Profile, ProfileStore};
 use weylus::transport::adb;
 use weylus::virtual_display::{self, VirtualDisplayConfig};
+use weylus::web::Web2UiMessage;
 use weylus::weylus::Weylus;
 
 /// Android package id of the bundled Weylus tablet shell.
@@ -88,9 +89,15 @@ struct Inner {
     weylus: Weylus,
     config: Config,
     running: bool,
+    /// Emits server events to the panel. Set once during app setup.
+    app: Option<AppHandle>,
 }
 
 impl AppState {
+    pub fn set_app(&self, app: AppHandle) {
+        self.inner.lock().unwrap().app = Some(app);
+    }
+
     /// The web port the server binds / the watcher reverse-tunnels.
     #[allow(dead_code)]
     pub fn web_port(&self) -> u16 {
@@ -122,6 +129,7 @@ impl Default for AppState {
                 weylus: Weylus::new(),
                 config,
                 running: false,
+                app: None,
             }),
             web_port_atomic,
         }
@@ -198,12 +206,16 @@ pub fn start_server(state: State<SharedState>) -> Result<ServerStatus, String> {
     }
     config::write_config(&inner.config);
     let config = inner.config.clone();
-    // ponytail: web messages (only UInputInaccessible on Linux) are dropped —
-    // this app is Windows-first and tray-only (no console to print to). Route
-    // `msg` to a Tauri event if Linux support ever matters.
+    let app = inner.app.clone();
+    // ponytail: UInputInaccessible (Linux only) is dropped — this app is Windows-first and
+    // tray-only (no console to print to). Route it to a Tauri event if Linux support ever matters.
     inner
         .weylus
-        .start(&config, |_msg| {})
+        .start(&config, move |msg| {
+            if let (Web2UiMessage::ProfileSaved(serial), Some(app)) = (msg, &app) {
+                let _ = app.emit("profile-changed", serial);
+            }
+        })
         .map_err(|e| format!("Failed to start server: {e}"))?;
     inner.running = true;
     Ok(status_of(&inner))
@@ -271,6 +283,15 @@ pub fn get_profile(serial: String) -> Profile {
 #[tauri::command]
 pub fn set_profile(serial: String, profile: Profile) -> Result<(), String> {
     ProfileStore::save(&serial, &profile).map_err(|e| e.to_string())
+}
+
+/// The tablet's physical panel size, landscape order, for the profile's Native preset.
+#[tauri::command]
+pub async fn get_panel_size(serial: String) -> Result<(u32, u32), String> {
+    tauri::async_runtime::spawn_blocking(move || weylus::transport::adb::panel_size(&serial))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 // ── Quality toggles ──────────────────────────────────────────────────────────
@@ -370,6 +391,37 @@ pub fn list_devices() -> Vec<DeviceInfo> {
 pub fn resolve_new_device(serial: String, preset: Profile, state: State<SharedState>) {
     let web_port = state.inner.lock().unwrap().config.web_port;
     weylus::transport::watcher::resolve_new_device(&serial, preset, web_port);
+}
+
+/// Applies `profile` to the stream running on `serial`. Returns `false` when none is running.
+#[tauri::command]
+pub async fn apply_profile(
+    serial: String,
+    profile: Profile,
+    app: AppHandle,
+) -> Result<bool, String> {
+    if !profile.video.is_valid() {
+        return Err("Resolution or frame rate is out of range.".into());
+    }
+    blocking(move || {
+        app.state::<weylus::transport::watcher::DeviceWatcher>()
+            .apply_profile(&serial, &profile)
+            .map_err(|e| format!("Could not update the stream on {serial}: {e}"))
+    })
+    .await
+}
+
+/// Starts the server if needed, then opens the tablet shell on `serial`.
+#[tauri::command]
+pub async fn open_device_app(serial: String, app: AppHandle) -> Result<ServerStatus, String> {
+    blocking(move || {
+        let status = start_server(app.state::<SharedState>())?;
+        app.state::<weylus::transport::watcher::DeviceWatcher>()
+            .open_app(&serial)
+            .map_err(|e| format!("Could not open the app on {serial}: {e}"))?;
+        Ok(status)
+    })
+    .await
 }
 
 // ── Bundled APK install / uninstall ────────────────────────────────────────────

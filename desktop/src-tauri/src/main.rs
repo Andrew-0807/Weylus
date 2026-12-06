@@ -78,6 +78,7 @@ fn main() {
             commands::stop_server,
             commands::set_access_code,
             commands::get_profile,
+            commands::get_panel_size,
             commands::set_profile,
             commands::get_quality,
             commands::set_quality,
@@ -85,6 +86,8 @@ fn main() {
             commands::get_virtual_display,
             commands::list_devices,
             commands::resolve_new_device,
+            commands::open_device_app,
+            commands::apply_profile,
             commands::get_web_port,
             commands::set_web_port,
             commands::get_start_minimized,
@@ -102,6 +105,7 @@ fn main() {
         ])
         .setup(|app| {
             let handle = app.handle().clone();
+            app.state::<SharedState>().set_app(handle.clone());
 
             // Point the core's adb calls at our bundled adb sidecar (resources/adb/adb.exe) so a
             // clean machine with no platform-tools installed still gets device detection/install.

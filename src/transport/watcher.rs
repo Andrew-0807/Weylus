@@ -76,8 +76,8 @@ pub struct DeviceWatcher {
     // tunnel tears down the adb reverse. ponytail: never GC'd on unplug within a
     // run — a tunnel to a gone device is harmless (adb no-ops it); re-plug replaces
     // it. Upgrade: drop on Disconnected if stale tunnels ever matter.
-    #[allow(dead_code)]
     tunnels: Arc<std::sync::Mutex<HashMap<String, ReverseTunnel>>>,
+    config: WatcherConfig,
 }
 
 impl DeviceWatcher {
@@ -89,6 +89,7 @@ impl DeviceWatcher {
         let handle = {
             let running = running.clone();
             let tunnels = tunnels.clone();
+            let config = config.clone();
             std::thread::spawn(move || {
                 watch_loop(config, running, tunnels, on_event);
             })
@@ -97,7 +98,31 @@ impl DeviceWatcher {
             running,
             handle: Some(handle),
             tunnels,
+            config,
         }
+    }
+
+    /// Opens the shell on `serial` in its saved role, or the Drawing default.
+    pub fn open_app(&self, serial: &str) -> io::Result<()> {
+        let profile = if ProfileStore::exists(serial) {
+            ProfileStore::load(serial)
+        } else {
+            Profile::drawing()
+        };
+        establish_and_launch(&self.config, serial, &profile, &self.tunnels)
+    }
+
+    /// Saves `profile` and reloads the running stream with it. Returns `false`, saving nothing,
+    /// when the shell is not in the foreground. The client ignores an unchanged URL.
+    pub fn apply_profile(&self, serial: &str, profile: &Profile) -> io::Result<bool> {
+        if !adb::is_app_foreground(serial, "com.weylus.shell")? {
+            return Ok(false);
+        }
+        ProfileStore::save(serial, profile)?;
+        ensure_virtual_display(serial, profile);
+        let port = self.config.web_port.load(Ordering::Relaxed);
+        adb::open_app(serial, &shell_url(port, serial, profile))?;
+        Ok(true)
     }
 
     /// Persist the user's choice for a previously-unknown device and, if the
@@ -292,6 +317,18 @@ fn connect_ready_device(
     }
 }
 
+/// Drops the old tunnel first, because dropping a tunnel removes the device's reverse on its port.
+fn replace_tunnel<T>(
+    tunnels: &std::sync::Mutex<HashMap<String, T>>,
+    serial: &str,
+    establish: impl FnOnce() -> io::Result<T>,
+) -> io::Result<()> {
+    let mut tunnels = tunnels.lock().unwrap();
+    tunnels.remove(serial);
+    tunnels.insert(serial.to_string(), establish()?);
+    Ok(())
+}
+
 /// Reverse-tunnel + (optional) install + launch the shell in `profile`'s role.
 fn establish_and_launch(
     config: &WatcherConfig,
@@ -300,27 +337,12 @@ fn establish_and_launch(
     tunnels: &std::sync::Mutex<HashMap<String, ReverseTunnel>>,
 ) -> io::Result<()> {
     let port = config.web_port.load(Ordering::Relaxed);
-    let tunnel = ReverseTunnel::establish(serial, port)?;
-    tunnels.lock().unwrap().insert(serial.to_string(), tunnel);
+    replace_tunnel(tunnels, serial, || ReverseTunnel::establish(serial, port))?;
 
-    // Honor the profile's `source` axis (D6): a virtual profile wants the stream
-    // to come from the Weylus virtual monitor, so create it (at the profile's mode)
-    // before launching. The client is pointed at it via `?capturable=` in shell_url.
-    // ponytail: VirtualSole ("only output") is treated like Virtual here — we do NOT
-    // auto-disable the real monitors (that would black out the desktop unprompted);
-    // add that behind an explicit confirm if a true headless mode is wanted.
+    ensure_virtual_display(serial, profile);
     if matches!(profile.source, Source::Virtual | Source::VirtualSole) {
-        use crate::virtual_display::{self, VirtualDisplayConfig, VirtualDisplayResult};
-        let vd = VirtualDisplayConfig {
-            width: profile.video.width,
-            height: profile.video.height,
-            refresh_rate: profile.video.fps,
-        };
-        if let VirtualDisplayResult::Error(e) = virtual_display::enable(&vd) {
-            warn!("Zero-touch: failed to enable virtual display for {serial}: {e}");
-        }
         // Armed until the client connects; the websocket handler releases the cursor.
-        virtual_display::lock_out_cursor();
+        crate::virtual_display::lock_out_cursor();
     }
 
     // D13: auto-install the shell if `pm list packages` shows it missing and we
@@ -344,8 +366,28 @@ fn establish_and_launch(
         }
     }
 
-    let url = shell_url(port, profile);
+    let url = shell_url(port, serial, profile);
     adb::open_app(serial, &url)
+}
+
+/// Honors the profile's `source` axis (D6): a virtual profile wants the stream to come from the
+/// Weylus virtual monitor, so create it (at the profile's mode) before launching. The client is
+/// pointed at it via `?capturable=` in shell_url.
+/// ponytail: VirtualSole ("only output") is treated like Virtual here — we do NOT auto-disable
+/// the real monitors (that would black out the desktop unprompted); add that behind an explicit
+/// confirm if a true headless mode is wanted.
+fn ensure_virtual_display(serial: &str, profile: &Profile) {
+    if matches!(profile.source, Source::Virtual | Source::VirtualSole) {
+        use crate::virtual_display::{self, VirtualDisplayConfig, VirtualDisplayResult};
+        let vd = VirtualDisplayConfig {
+            width: profile.video.width,
+            height: profile.video.height,
+            refresh_rate: profile.video.fps,
+        };
+        if let VirtualDisplayResult::Error(e) = virtual_display::enable(&vd) {
+            warn!("Failed to enable virtual display for {serial}: {e}");
+        }
+    }
 }
 
 /// Build the loopback URL handed to the shell, carrying the Profile's role.
@@ -353,7 +395,7 @@ fn establish_and_launch(
 /// ponytail: access-code is NOT appended here — the zero-touch launch mirrors the
 /// current manual-connect path (`gui.rs`), which also omits it. LAN-vs-USB auth
 /// policy is deferred (BUILD-SPEC open question #4) — do not silently decide it.
-fn shell_url(port: u16, profile: &Profile) -> String {
+fn shell_url(port: u16, serial: &str, profile: &Profile) -> String {
     // The PC owns the session's video + input axes (D6). Carry them so the client
     // applies the Profile instead of its own sliders/checkboxes — a single, PC-side
     // source of truth. `lib.ts` reads ?w/?h/?fps/?input and hides the now-redundant
@@ -364,8 +406,10 @@ fn shell_url(port: u16, profile: &Profile) -> String {
         Input::Pointer => "pointer",
         Input::Stylus => "stylus",
     };
+    // The native client echoes the serial back when its panel saves settings to this profile.
+    let serial: String = url::form_urlencoded::byte_serialize(serial.as_bytes()).collect();
     let mut url = format!(
-        "http://127.0.0.1:{port}/?role={}&w={}&h={}&fps={}&input={}&link=usb",
+        "http://127.0.0.1:{port}/?role={}&w={}&h={}&fps={}&input={}&link=usb&serial={serial}",
         profile.role_url_param(),
         v.width,
         v.height,
@@ -375,13 +419,11 @@ fn shell_url(port: u16, profile: &Profile) -> String {
     // Virtual sources: point the client at the virtual monitor so it streams that
     // instead of the primary (the source axis isn't otherwise carried in the URL).
     if matches!(profile.source, Source::Virtual | Source::VirtualSole) {
-        if let Some(hint) = crate::virtual_display::wait_for_virtual_capturable_hint(
+        // Match by kind: Windows renumbers the virtual display whenever the device restarts.
+        let _ = crate::virtual_display::wait_for_virtual_capturable_hint(
             std::time::Duration::from_millis(1500),
-        ) {
-            url.push_str(&format!("&capturable={hint}"));
-        } else {
-            url.push_str("&capturable=virtual");
-        }
+        );
+        url.push_str("&capturable=virtual");
     } else if let Some(mon) = &profile.monitor {
         url.push_str(&format!("&capturable={mon}"));
     }
@@ -407,7 +449,7 @@ pub fn resolve_new_device(serial: &str, preset: Profile, web_port: u16) {
         warn!("Failed to save profile for {serial}: {e}");
     }
     // Re-launch in the chosen role (the tunnel is already up from auto-connect).
-    let url = shell_url(web_port, &preset);
+    let url = shell_url(web_port, serial, &preset);
     if let Err(e) = adb::open_app(serial, &url) {
         debug!("Re-launch after resolve for {serial} failed (device may be gone): {e}");
     }
@@ -539,5 +581,37 @@ mod tests {
         assert_eq!(d1, vec![("AAA".to_string(), "device".to_string())]);
         let (d2, _) = parse_track_frame(&two.as_bytes()[c1..]).unwrap();
         assert_eq!(d2, vec![("BBB".to_string(), "offline".to_string())]);
+    }
+
+    #[test]
+    fn replacing_a_tunnel_drops_the_old_one_before_establishing() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct Tracked(Rc<RefCell<Vec<&'static str>>>);
+        impl Drop for Tracked {
+            fn drop(&mut self) {
+                self.0.borrow_mut().push("removed");
+            }
+        }
+
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let tunnels = std::sync::Mutex::new(HashMap::new());
+        tunnels
+            .lock()
+            .unwrap()
+            .insert("tablet".to_string(), Tracked(log.clone()));
+
+        replace_tunnel(&tunnels, "tablet", || {
+            log.borrow_mut().push("established");
+            Ok(Tracked(log.clone()))
+        })
+        .unwrap();
+        assert_eq!(*log.borrow(), ["removed", "established"]);
+        assert!(tunnels.lock().unwrap().contains_key("tablet"));
+
+        let failed = replace_tunnel(&tunnels, "tablet", || Err(io::Error::other("no device")));
+        assert!(failed.is_err());
+        assert!(tunnels.lock().unwrap().is_empty());
     }
 }

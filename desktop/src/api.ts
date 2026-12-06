@@ -113,6 +113,18 @@ export const setProfile = (serial: string, profile: Profile) =>
  *  role (watcher::resolve_new_device). Use this from the first-contact prompt. */
 export const resolveNewDevice = (serial: string, preset: Profile) =>
   invoke<void>("resolve_new_device", { serial, preset });
+/** The tablet's physical panel size as `[width, height]`, landscape order. */
+export const getPanelSize = (serial: string) =>
+  invoke<[number, number]>("get_panel_size", { serial });
+/** Applies a profile to the running stream. Resolves `false` when none is running. */
+export const applyProfile = (serial: string, profile: Profile) =>
+  invoke<boolean>("apply_profile", { serial, profile });
+/** Fires with the serial whose profile a connected tablet changed. */
+export const onProfileChanged = (cb: (serial: string) => void): Promise<UnlistenFn> =>
+  listen<string>("profile-changed", (e) => cb(e.payload));
+/** Starts the server if needed and opens the tablet app on `serial`. */
+export const openDeviceApp = (serial: string) =>
+  invoke<ServerStatus>("open_device_app", { serial });
 export const getQuality = () =>
   invoke<QualitySettings>("get_quality");
 export const setQuality = (quality: QualitySettings) =>

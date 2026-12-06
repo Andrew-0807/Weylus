@@ -57,6 +57,9 @@ pub enum MessageInbound {
     /// feature is off, receiving it is a cheap no-op (the report is dropped). The client only
     /// *sends* it when `?perf=1` is present. See `src/metrics.rs` for the schema.
     ClientMetrics(ClientMetricsReport),
+    /// Settings changed in the native client's panel. The host saves them to the device profile
+    /// only for a loopback peer, which is how a USB-tunneled client arrives.
+    ClientSettings(crate::profile::ClientSettings),
 }
 
 #[derive(Serialize, Deserialize, Debug)]

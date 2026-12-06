@@ -30,6 +30,8 @@ pub enum WebStartUpMessage {
 
 pub enum Web2UiMessage {
     UInputInaccessible,
+    /// A connected tablet saved new settings to this serial's profile.
+    ProfileSaved(String),
 }
 
 pub const INDEX_HTML: &str = std::include_str!("../www/templates/index.html");
@@ -186,7 +188,9 @@ async fn serve(
             let (response, fut) = upgrade::upgrade(&mut req).unwrap();
             num_clients.fetch_add(1, Ordering::Relaxed);
 
-            let config = context.weylus_client_config.clone();
+            let mut config = context.weylus_client_config.clone();
+            config.local_peer = addr.ip().to_canonical().is_loopback();
+            let sender_profile = sender_ui.clone();
             tokio::spawn(async move {
                 match fut.await {
                     Ok(ws) => {
@@ -205,6 +209,13 @@ async fn serve(
                                         );
                                     }
                                 },
+                                Box::new(move |serial| {
+                                    if let Err(err) = sender_profile
+                                        .blocking_send(Web2UiMessage::ProfileSaved(serial))
+                                    {
+                                        warn!("Failed to send message 'ProfileSaved': {err}.");
+                                    }
+                                }),
                                 config,
                             );
                             client.run();

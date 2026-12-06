@@ -278,6 +278,53 @@ pub fn is_package_installed(serial: &str, pkg: &str) -> io::Result<bool> {
     Ok(stdout.lines().any(|l| l.trim() == format!("package:{pkg}")))
 }
 
+/// The device's physical panel size in landscape order (`width >= height`), from `wm size`.
+pub fn panel_size(serial: &str) -> io::Result<(u32, u32)> {
+    let output = adb_command()
+        .args(["-s", serial, "shell", "wm", "size"])
+        .output()?;
+    check_status(&output, "adb shell wm size")?;
+    parse_wm_size(&String::from_utf8_lossy(&output.stdout))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unexpected `wm size` output"))
+}
+
+/// Parses `Physical size: 2120x3000` (ignoring any `Override size:` line) into landscape order.
+fn parse_wm_size(stdout: &str) -> Option<(u32, u32)> {
+    let size = stdout
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Physical size:"))?;
+    let (a, b) = size.trim().split_once('x')?;
+    let (a, b): (u32, u32) = (a.parse().ok()?, b.parse().ok()?);
+    Some((a.max(b), a.min(b)))
+}
+
+/// Whether `pkg` owns the device's top resumed activity.
+pub fn is_app_foreground(serial: &str, pkg: &str) -> io::Result<bool> {
+    let output = adb_command()
+        .args([
+            "-s",
+            serial,
+            "shell",
+            "dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity'",
+        ])
+        .output()?;
+    // grep exits 1 when nothing is resumed (screen off), which is a valid "no".
+    if !output.status.success() && !output.stderr.is_empty() {
+        check_status(&output, "adb shell dumpsys activity")?;
+    }
+    Ok(top_activity_is(
+        &String::from_utf8_lossy(&output.stdout),
+        pkg,
+    ))
+}
+
+fn top_activity_is(dumpsys: &str, pkg: &str) -> bool {
+    dumpsys
+        .lines()
+        .next()
+        .is_some_and(|line| line.contains(&format!(" {pkg}/")))
+}
+
 /// `versionCode` of `pkg` installed on the device, or `None` if it isn't installed.
 ///
 /// Reads `dumpsys package <pkg>` and pulls the first `versionCode=NNN` token. The zero-touch
@@ -300,7 +347,7 @@ pub fn installed_version_code(serial: &str, pkg: &str) -> io::Result<Option<u32>
 /// `versionCode` of the bundled `com.weylus.shell` APK. **Must be kept in lockstep with
 /// `android/app/build.gradle.kts` `versionCode`** — the zero-touch flow reinstalls when the
 /// device's installed code is lower than this, so bump both together when shipping a new shell.
-pub const SHELL_VERSION_CODE: u32 = 4;
+pub const SHELL_VERSION_CODE: u32 = 5;
 
 /// Install (or reinstall, `-r`) an APK onto the device (`adb install -r <apk>`).
 ///
@@ -372,6 +419,19 @@ fn check_status(output: &Output, ctx: &str) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parses_the_physical_panel_size_in_landscape_order() {
+        let out = "Physical size: 2120x3000
+Override size: 1060x1500
+";
+        assert_eq!(super::parse_wm_size(out), Some((3000, 2120)));
+        assert_eq!(
+            super::parse_wm_size("Physical size: 2560x1600"),
+            Some((2560, 1600))
+        );
+        assert_eq!(super::parse_wm_size("error: no devices"), None);
+    }
+
     use super::*;
 
     /// The zero-touch upgrade (`watcher.rs`) reinstalls only when the device's installed
@@ -396,6 +456,17 @@ mod tests {
             "android/app/build.gradle.kts versionCode ({code}) and adb::SHELL_VERSION_CODE \
              ({SHELL_VERSION_CODE}) must be bumped together"
         );
+    }
+
+    #[test]
+    fn top_activity_matches_the_exact_package() {
+        let line = "  topResumedActivity=ActivityRecord{193 u0 com.weylus.shell/.NativeStreamActivity t9}\n";
+        assert!(top_activity_is(line, "com.weylus.shell"));
+        assert!(!top_activity_is(line, "com.weylus"));
+        let other =
+            "  topResumedActivity=ActivityRecord{160 u0 com.android.launcher/.Launcher t5}\n";
+        assert!(!top_activity_is(other, "com.weylus.shell"));
+        assert!(!top_activity_is("", "com.weylus.shell"));
     }
 
     #[test]

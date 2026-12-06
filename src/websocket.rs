@@ -17,7 +17,12 @@ use crate::protocol::{
     WeylusReceiver, WeylusSender, WheelEvent,
 };
 
+use crate::profile::{ClientSettings, ProfileStore};
 use crate::video::{EncoderOptions, VideoEncoder};
+
+/// Connected clients. A live settings reload connects the new socket before the old one finishes
+/// closing, so only the last client to leave may re-arm the cursor barrier.
+static ACTIVE_CLIENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 struct VideoConfig {
     capturable: Box<dyn Capturable>,
@@ -55,9 +60,7 @@ pub struct WeylusClientHandler<S, R, FnUInput> {
     capturables: Vec<Box<dyn Capturable>>,
     #[allow(dead_code)]
     on_uinput_inaccessible: FnUInput,
-    // Only read on Linux (wayland_support); encoder_options is consumed at
-    // construction, so the stored config is otherwise inert off Linux.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    on_profile_saved: Box<dyn Fn(String) + Send>,
     config: WeylusClientConfig,
     #[cfg(target_os = "linux")]
     capture_cursor: bool,
@@ -70,6 +73,8 @@ pub struct WeylusClientHandler<S, R, FnUInput> {
 #[derive(Clone, Copy)]
 pub struct WeylusClientConfig {
     pub encoder_options: EncoderOptions,
+    /// The peer is on loopback, which includes clients on the USB reverse tunnel.
+    pub local_peer: bool,
     #[cfg(target_os = "linux")]
     pub wayland_support: bool,
 }
@@ -79,6 +84,7 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
         sender: S,
         receiver: R,
         on_uinput_inaccessible: FnUInput,
+        on_profile_saved: Box<dyn Fn(String) + Send>,
         config: WeylusClientConfig,
     ) -> Self
     where
@@ -112,6 +118,7 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
             input_device: None,
             capturables: vec![],
             on_uinput_inaccessible,
+            on_profile_saved,
             config,
             #[cfg(target_os = "linux")]
             capture_cursor: false,
@@ -129,6 +136,7 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
         FnUInput: Fn(),
     {
         // A device is now streaming: let the cursor reach the virtual display again.
+        ACTIVE_CLIENTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         crate::virtual_display::release_cursor();
         for message in self.receiver.take().unwrap() {
             match message {
@@ -156,6 +164,9 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
                             #[cfg(feature = "instrumentation")]
                             self.metrics.record_client(_report);
                         }
+                        MessageInbound::ClientSettings(settings) => {
+                            self.save_client_settings(settings)
+                        }
                         MessageInbound::ChooseCustomInputAreas => {
                             let (sender, receiver) = std::sync::mpsc::channel();
                             crate::input_area::get_input_area(sender);
@@ -180,9 +191,11 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
             }
         }
 
-        // Device disconnected: re-arm the cursor barrier so nothing wanders onto the blank
+        // Last device disconnected: re-arm the cursor barrier so nothing wanders onto the blank
         // virtual display until a device connects again.
-        crate::virtual_display::lock_out_cursor();
+        if ACTIVE_CLIENTS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            crate::virtual_display::lock_out_cursor();
+        }
 
         drop(self.video_sender);
         if let Err(err) = self.video_thread.join() {
@@ -195,6 +208,29 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
         S: WeylusSender,
     {
         send_message(&mut self.sender, message)
+    }
+
+    /// Saves a tablet's panel settings. LAN peers are refused, because the serial they send is
+    /// unauthenticated and would let them rewrite another device's profile.
+    fn save_client_settings(&mut self, settings: ClientSettings)
+    where
+        S: WeylusSender,
+    {
+        if !self.config.local_peer {
+            warn!("Refused client settings from a non-local peer.");
+            return;
+        }
+        let Some(profile) = ProfileStore::load(&settings.serial).with_client_settings(&settings)
+        else {
+            self.send_message(MessageOutbound::ConfigError(
+                "Settings are out of range!".to_string(),
+            ));
+            return;
+        };
+        match ProfileStore::save(&settings.serial, &profile) {
+            Ok(()) => (self.on_profile_saved)(settings.serial),
+            Err(err) => warn!("Failed to save client settings: {err}"),
+        }
     }
 
     fn process_wheel_event(&mut self, event: &WheelEvent) {
@@ -419,8 +455,8 @@ fn handle_video<S: WeylusSender + Clone + 'static>(
                 };
 
                 // Decide zero-copy eligibility: needs a shared D3D11 device and no downscale
-                // (nvenc can't scale). The cursor is now composited on the GPU (DrawIconEx via GDI
-                // interop in direct_dxgi), so capture_cursor no longer forces the CPU path.
+                // (nvenc can't scale). The cursor is composited on the GPU (gpu_cursor shaders in
+                // direct_dxgi), so capture_cursor does not force the CPU path.
                 gpu_mode = std::env::var_os("WEYLUS_NO_ZEROCOPY").is_none()
                     && recorder.as_ref().map_or(false, |r| {
                         if r.d3d11_device().is_null() {

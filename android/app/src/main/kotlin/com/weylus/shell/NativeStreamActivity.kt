@@ -2,8 +2,10 @@ package com.weylus.shell
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
+import android.graphics.drawable.GradientDrawable
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.net.Uri
@@ -11,21 +13,35 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.InputType
 import android.util.Log
 import android.view.Display
+import android.view.Gravity
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.widget.ArrayAdapter
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageButton
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.Spinner
+import android.widget.TextView
+import android.widget.Toast
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.net.URI
 import java.nio.ByteBuffer
@@ -74,14 +90,37 @@ class NativeStreamActivity : Activity() {
     private var nativeW = 2560
     private var nativeH = 1440
     private var nativeRefresh = 90
+    // The physical panel size, kept apart from nativeW/H (which a Profile's ?w/?h overrides) for
+    // the settings panel's Native and Downscale presets.
+    private var panelW = 2560
+    private var panelH = 1440
     private var codec = "hevc"  // override via --es codec h264 (h264_nvenc encodes faster than hevc)
-    // Off by default: capturing the cursor triggers the host's per-frame GDI cursor draw which
-    // roughly halves fps. Enable when you need to see the PC cursor: --ei cursor 1.
-    private var captureCursor = false
+    // On by default: the host draws the cursor with GPU shaders. Override with --ei cursor 0.
+    private var captureCursor = true
     private var powerSaveReceiver: android.content.BroadcastReceiver? = null
     // `?capturable=<name|index>` from the URL (same hint the web client honors), or --es caphint.
     // The host's zero-touch launch points us at the virtual display this way.
     private var capHint: String? = null
+    private var streamUrl = ""
+    private var inputMode = "stylus"
+    // Display names from the host's CapturableList, shown in the settings panel.
+    private var capNames: List<String> = emptyList()
+
+    // Stats overlay: decoder rates arrive once a second, RTT from the Ping/Pong probe.
+    private lateinit var statsView: TextView
+    // Local dot under a hovering pen, drawn on the tablet so it tracks with zero stream latency.
+    private lateinit var hoverDot: View
+    // Android fires HOVER_EXIT right before a pen touches down; the leave is deferred so a
+    // touch-down can cancel it and the host never sees a spurious cancel before the stroke.
+    private var pendingLeave: Runnable? = null
+    private var showStats = true
+    private var rttMs: Long? = null
+    private val pingTick = object : Runnable {
+        override fun run() {
+            ws?.send("{\"Ping\":${android.os.SystemClock.elapsedRealtime()}}")
+            handler.postDelayed(this, 1000)
+        }
+    }
 
     // Reconnect state. All of it is touched on the main thread only.
     private val handler = Handler(Looper.getMainLooper())
@@ -93,7 +132,33 @@ class NativeStreamActivity : Activity() {
         super.onCreate(savedInstanceState)
 
         surfaceView = SurfaceView(this)
-        setContentView(surfaceView)
+        statsView = TextView(this).apply {
+            setTextColor(0xFFFFFFFF.toInt())
+            setBackgroundColor(0x99000000.toInt())
+            textSize = 12f
+            typeface = android.graphics.Typeface.MONOSPACE
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            text = "connecting…"
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.START,
+            ).apply { setMargins(dp(8), dp(8), 0, 0) }
+        }
+        setContentView(FrameLayout(this).apply {
+            addView(surfaceView)
+            addView(statsView)
+            hoverDot = View(this@NativeStreamActivity).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(0xFFFFFFFF.toInt())
+                    setStroke(dp(1), 0xFF000000.toInt())
+                }
+                layoutParams = FrameLayout.LayoutParams(dp(8), dp(8))
+                visibility = View.GONE
+            }
+            addView(hoverDot)
+            addView(settingsButton())
+        })
         setupTouchInput()
 
         // REUSE the WebView shell's exact perf flags — they matter for the fps target.
@@ -113,6 +178,7 @@ class NativeStreamActivity : Activity() {
             return
         }
         prefs.edit().putString("last_url", url).apply()
+        streamUrl = url
         // Query the tablet's native panel mode (landscape-normalized) so the host can drive the
         // virtual display to match. supportedModes gives the max refresh at the native resolution.
         var panelHz = nativeRefresh
@@ -129,6 +195,8 @@ class NativeStreamActivity : Activity() {
         // 244Hz) to actually reach the panel's real rate. fps stays the panel rate (the tablet's
         // true present max); the VDD after over-drive supplies ~that many unique frames.
         nativeRefresh = minOf(244, panelHz * 2)
+        panelW = nativeW
+        panelH = nativeH
         // No readability downscale here (the web client's readable_mode): it was silently reporting
         // the reduced size as native_*, so the host drove the virtual display to 2280x1608 on a
         // 3000x2120 panel. Report the real panel mode; --ei w/h still scales the request down, but
@@ -147,11 +215,17 @@ class NativeStreamActivity : Activity() {
         // Request the over-drive rate (not the panel rate): the host's frame-rate pacing would
         // otherwise beat against the ~half-rate VDD and clip delivered frames. The tablet still
         // only presents at its panel refresh; extra requested headroom just avoids the gate.
-        fps = intent.getIntExtra("fps", nativeRefresh)
+        // A frame rate chosen in the Profile or settings panel takes precedence over it.
+        val qFps = q?.getQueryParameter("fps")?.toIntOrNull()?.takeIf { it > 0 }
+        fps = intent.getIntExtra("fps", qFps ?: nativeRefresh)
         // Override the refresh reported to the host (drives the virtual-display mode): --ei refresh N.
         nativeRefresh = intent.getIntExtra("refresh", nativeRefresh)
-        codec = intent.getStringExtra("codec") ?: "hevc"
-        captureCursor = intent.getIntExtra("cursor", 0) == 1
+        inputMode = q?.getQueryParameter("input") ?: "stylus"
+        codec = intent.getStringExtra("codec") ?: prefs.getString("codec", "hevc") ?: "hevc"
+        captureCursor = if (intent.hasExtra("cursor")) intent.getIntExtra("cursor", 0) == 1
+            else prefs.getBoolean("capture_cursor", true)
+        showStats = prefs.getBoolean("show_stats", true)
+        statsView.visibility = if (showStats) View.VISIBLE else View.GONE
         wsUrl = toWsUrl(url)
         Log.i(TAG, "Native stream connecting to $wsUrl (cap=$capId hint=$capHint " +
             "${maxW}x${maxH}@$fps native=${nativeW}x${nativeH}@$nativeRefresh)")
@@ -163,7 +237,7 @@ class NativeStreamActivity : Activity() {
                 // to the current surface rather than capturing one snapshot. Start the WS the first
                 // time we get a surface.
                 if (decoder == null) {
-                    decoder = Decoder(holder.surface)
+                    decoder = Decoder(holder.surface, ::onStats)
                     connect(wsUrl)
                 } else {
                     decoder!!.setSurface(holder.surface)
@@ -182,13 +256,41 @@ class NativeStreamActivity : Activity() {
     // touchX/viewWidth is the normalized coord the host expects — same [0,1] mapping the browser
     // sends. ponytail: assumes no letterbox (native-res path). Ceiling: with Force-16:9 or an
     // aspect mismatch the video is pillarboxed and touches would be offset; would then need the
-    // real video rect. Hover (stylus-not-touching) and pen tilt are omitted for now.
+    // real video rect. Pen tilt is omitted.
     @SuppressLint("ClickableViewAccessibility")
     private fun setupTouchInput() {
         surfaceView.setOnTouchListener { v, event -> handleMotion(v, event); true }
+        surfaceView.setOnHoverListener { v, event -> handleHover(v, event) }
+    }
+
+    // Pen hover: a buttonless pointermove is how the host moves the pen cursor without ink
+    // (windows_input.rs sets INRANGE without INCONTACT), same as the browser client sends.
+    private fun handleHover(v: View, event: MotionEvent): Boolean {
+        val tool = event.getToolType(0)
+        if (inputMode != "stylus" ||
+            (tool != MotionEvent.TOOL_TYPE_STYLUS && tool != MotionEvent.TOOL_TYPE_ERASER)) return false
+        val w = v.width.toFloat().coerceAtLeast(1f)
+        val h = v.height.toFloat().coerceAtLeast(1f)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
+                pendingLeave?.let { handler.removeCallbacks(it); pendingLeave = null }
+                hoverDot.translationX = event.x - hoverDot.width / 2f
+                hoverDot.translationY = event.y - hoverDot.height / 2f
+                hoverDot.visibility = View.VISIBLE
+                ws?.send(pointerJson("pointermove", event, 0, w, h, false, false))
+            }
+            MotionEvent.ACTION_HOVER_EXIT -> {
+                hoverDot.visibility = View.GONE
+                val leave = pointerJson("pointerleave", event, 0, w, h, false, false)
+                pendingLeave = Runnable { pendingLeave = null; ws?.send(leave) }
+                    .also { handler.postDelayed(it, 150) }
+            }
+        }
+        return true
     }
 
     private fun handleMotion(v: View, event: MotionEvent) {
+        if (inputMode == "none") return
         val sock = ws ?: return
         val w = v.width.toFloat().coerceAtLeast(1f)
         val h = v.height.toFloat().coerceAtLeast(1f)
@@ -197,8 +299,11 @@ class NativeStreamActivity : Activity() {
             MotionEvent.ACTION_MOVE ->
                 for (i in 0 until event.pointerCount)
                     sock.send(pointerJson("pointermove", event, i, w, h, false, true))
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN ->
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                pendingLeave?.let { handler.removeCallbacks(it); pendingLeave = null }
+                hoverDot.visibility = View.GONE
                 sock.send(pointerJson("pointerdown", event, event.actionIndex, w, h, true, true))
+            }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP ->
                 sock.send(pointerJson("pointerup", event, event.actionIndex, w, h, true, false))
             MotionEvent.ACTION_CANCEL ->
@@ -215,7 +320,8 @@ class NativeStreamActivity : Activity() {
         val ny = (e.getY(i) / h).coerceIn(0f, 1f)
         val tool = e.getToolType(i)
         val ptype = when (tool) {
-            MotionEvent.TOOL_TYPE_STYLUS, MotionEvent.TOOL_TYPE_ERASER -> "pen"
+            MotionEvent.TOOL_TYPE_STYLUS, MotionEvent.TOOL_TYPE_ERASER ->
+                if (inputMode == "pointer") "touch" else "pen"
             MotionEvent.TOOL_TYPE_MOUSE -> "mouse"
             else -> "touch"
         }
@@ -230,6 +336,180 @@ class NativeStreamActivity : Activity() {
             """"timestamp":$ts,"is_primary":$primary,"pointer_type":"$ptype",""" +
             """"button":$button,"buttons":$buttons,"x":$nx,"y":$ny,"pressure":$pressure,""" +
             """"tilt_x":0,"tilt_y":0,"twist":0,"width":0.0,"height":0.0}}"""
+    }
+
+    // --- settings panel -------------------------------------------------------
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    /** Gear button the user can drag anywhere; a tap opens the settings. Position persists. */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun settingsButton() = ImageButton(this).apply {
+        setImageResource(R.drawable.ic_settings)
+        background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(0x99000000.toInt()) }
+        setPadding(dp(10), dp(10), dp(10), dp(10))
+        alpha = 0.6f
+        contentDescription = "Stream settings"
+        layoutParams = FrameLayout.LayoutParams(dp(44), dp(44), Gravity.TOP or Gravity.START)
+        setOnClickListener { showSettings() }
+
+        // Stored as fractions of the free area so the spot survives rotation and resolution changes.
+        val prefs = getSharedPreferences("weylus_shell_prefs", Context.MODE_PRIVATE)
+        fun maxX() = ((parent as View).width - width).toFloat().coerceAtLeast(0f)
+        fun maxY() = ((parent as View).height - height).toFloat().coerceAtLeast(0f)
+        post {
+            x = prefs.getFloat("gear_fx", 1f) * maxX() - (if (prefs.contains("gear_fx")) 0 else dp(8))
+            y = prefs.getFloat("gear_fy", 0f) * maxY() + (if (prefs.contains("gear_fy")) 0 else dp(8))
+        }
+
+        val slop = ViewConfiguration.get(context).scaledTouchSlop
+        var downRawX = 0f; var downRawY = 0f; var startX = 0f; var startY = 0f; var dragging = false
+        setOnTouchListener { v, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = e.rawX; downRawY = e.rawY; startX = v.x; startY = v.y; dragging = false
+                    v.isPressed = true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = e.rawX - downRawX; val dy = e.rawY - downRawY
+                    if (!dragging && dx * dx + dy * dy > slop * slop) { dragging = true; v.isPressed = false }
+                    if (dragging) {
+                        v.x = (startX + dx).coerceIn(0f, maxX())
+                        v.y = (startY + dy).coerceIn(0f, maxY())
+                    }
+                }
+                MotionEvent.ACTION_UP -> {
+                    v.isPressed = false
+                    if (dragging) prefs.edit()
+                        .putFloat("gear_fx", if (maxX() > 0) v.x / maxX() else 1f)
+                        .putFloat("gear_fy", if (maxY() > 0) v.y / maxY() else 0f)
+                        .apply()
+                    else v.performClick()
+                }
+                MotionEvent.ACTION_CANCEL -> v.isPressed = false
+            }
+            true
+        }
+    }
+
+    private fun showSettings() {
+        val width = numberField(maxW, "Width")
+        val height = numberField(maxH, "Height")
+        val rate = numberField(fps, "Frame rate")
+        // Panel size divided by the factor, rounded to even pixels (video codecs need even sizes).
+        fun scaled(factor: Double) = Pair(
+            (Math.round(panelW / factor / 2) * 2).toInt(), (Math.round(panelH / factor / 2) * 2).toInt())
+        val factors = listOf(1.0, 1.5, 2.0)
+        val downscale = spinner(listOf("None", "1.5x", "2x"),
+            factors.indexOfFirst { scaled(it) == Pair(maxW, maxH) }.coerceAtLeast(0))
+        fun fill(size: Pair<Int, Int>) {
+            width.setText(size.first.toString()); height.setText(size.second.toString())
+        }
+        // onItemSelected also fires for the initial selection; skip it so opening the dialog
+        // does not overwrite a custom size.
+        var userPick = false
+        downscale.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(p: android.widget.AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                if (userPick) fill(scaled(factors[pos])) else userPick = true
+            }
+            override fun onNothingSelected(p: android.widget.AdapterView<*>?) {}
+        }
+        val native = android.widget.Button(this).apply {
+            text = "Native (${panelW}x$panelH)"
+            setOnClickListener { fill(scaled(1.0)); downscale.setSelection(0) }
+        }
+        val inputs = listOf("stylus", "pointer", "none")
+        val input = spinner(listOf("Stylus (pressure)", "Touch / pointer", "None (passive)"),
+            inputs.indexOf(inputMode).coerceAtLeast(0))
+        val display = spinner(capNames.ifEmpty { listOf("Current display") },
+            capId.coerceIn(0, (capNames.size - 1).coerceAtLeast(0)))
+        val codecs = listOf("hevc", "h264")
+        val codecPick = spinner(listOf("HEVC", "H.264"), codecs.indexOf(codec).coerceAtLeast(0))
+        val cursor = CheckBox(this).apply { text = "Show PC cursor"; isChecked = captureCursor }
+        val stats = CheckBox(this).apply { text = "Show stats"; isChecked = showStats }
+        val form = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+            listOf("Width" to width, "Height" to height, "Resolution" to native,
+                "Downscale" to downscale, "Frame rate" to rate, "Input" to input,
+                "Display" to display, "Codec" to codecPick).forEach { (label, view) ->
+                addView(TextView(context).apply { text = label; setPadding(0, dp(8), 0, 0) })
+                addView(view)
+            }
+            addView(cursor)
+            addView(stats)
+        }
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Stream settings")
+            .setView(ScrollView(this).apply { addView(form) })
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Apply", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val w = width.text.toString().toIntOrNull() ?: 0
+                val h = height.text.toString().toIntOrNull() ?: 0
+                val f = rate.text.toString().toIntOrNull() ?: 0
+                if (w !in 640..4096 || h !in 480..2160 || f !in 1..244) {
+                    Toast.makeText(this, "Use 640-4096 x 480-2160 at 1-244 fps", Toast.LENGTH_LONG).show()
+                    return@setOnClickListener
+                }
+                dialog.dismiss()
+                // Display-only: takes effect at once and needs no stream reload.
+                showStats = stats.isChecked
+                statsView.visibility = if (showStats) View.VISIBLE else View.GONE
+                getSharedPreferences("weylus_shell_prefs", Context.MODE_PRIVATE).edit()
+                    .putBoolean("show_stats", showStats).apply()
+                applySettings(w, h, f, inputs[input.selectedItemPosition],
+                    capNames.getOrNull(display.selectedItemPosition),
+                    codecs[codecPick.selectedItemPosition], cursor.isChecked)
+            }
+        }
+        dialog.show()
+    }
+
+    private fun numberField(value: Int, label: String) = EditText(this).apply {
+        inputType = InputType.TYPE_CLASS_NUMBER
+        setText(value.toString())
+        contentDescription = label
+    }
+
+    private fun spinner(items: List<String>, selected: Int) = Spinner(this).apply {
+        adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, items)
+        setSelection(selected)
+    }
+
+    /** Saves the settings to the host profile (USB sessions) and reloads the stream with them. */
+    private fun applySettings(
+        w: Int, h: Int, f: Int, input: String, displayName: String?, newCodec: String, cursor: Boolean,
+    ) {
+        val displayId = displayName?.let { Regex("DISPLAY\\d+").find(it)?.value }
+        val isVirtual = displayName?.contains("Virtual Display") == true
+        val old = Uri.parse(streamUrl)
+        val serial = old.getQueryParameter("serial")
+        if (serial != null) {
+            val settings = JSONObject().put("serial", serial).put("width", w).put("height", h)
+                .put("fps", f).put("input", input)
+                .put("source", if (isVirtual) "virtual" else "primary")
+            if (!isVirtual && displayId != null) settings.put("monitor", displayId)
+            ws?.send(JSONObject().put("ClientSettings", settings).toString())
+        }
+        val replaced = mapOf("w" to "$w", "h" to "$h", "fps" to "$f", "input" to input,
+            "role" to if (input == "none") "display" else "drawing") +
+            // Windows renumbers the virtual display when it restarts, so match it by kind.
+            ((if (isVirtual) "virtual" else displayId)?.let { mapOf("capturable" to it) } ?: emptyMap())
+        val next = old.buildUpon().clearQuery().apply {
+            old.queryParameterNames.filter { it !in replaced }
+                .forEach { appendQueryParameter(it, old.getQueryParameter(it)) }
+            replaced.forEach { (k, v) -> appendQueryParameter(k, v) }
+        }.build().toString()
+        getSharedPreferences("weylus_shell_prefs", Context.MODE_PRIVATE).edit()
+            .putString("last_url", next).putString("codec", newCodec)
+            .putBoolean("capture_cursor", cursor).apply()
+        // Launch extras would override the values just chosen.
+        setIntent(Intent(intent).putExtra("url", next).apply {
+            listOf("w", "h", "fps", "cap", "caphint", "codec", "cursor").forEach { removeExtra(it) }
+        })
+        recreate()
     }
 
     /**
@@ -289,7 +569,11 @@ class NativeStreamActivity : Activity() {
         val req = Request.Builder().url(wsUrl).build()
         ws = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                handler.post { reconnectDelayMs = 500L }
+                handler.post {
+                    reconnectDelayMs = 500L
+                    handler.removeCallbacks(pingTick)
+                    handler.post(pingTick)
+                }
                 // The server's capturable list is empty until GetCapturableList is called;
                 // Config's capturable_id indexes into it, so ask FIRST, then send Config on the
                 // CapturableList reply (mirrors the web client). Otherwise: "invalid id 0".
@@ -299,9 +583,19 @@ class NativeStreamActivity : Activity() {
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 // Bare JSON strings: "ConfigOk" then "NewVideo". Everything after is binary fMP4.
+                if (text.startsWith("{\"Pong\"")) {
+                    val sent = runCatching { JSONObject(text).getLong("Pong") }.getOrNull() ?: return
+                    handler.post { rttMs = android.os.SystemClock.elapsedRealtime() - sent }
+                    return
+                }
                 Log.i(TAG, "WS text: $text")
                 if (text.contains("CapturableList")) {
                     resolveCapId(text)
+                    val names = runCatching {
+                        val list = JSONObject(text).getJSONArray("CapturableList")
+                        List(list.length()) { list.getString(it) }
+                    }.getOrDefault(emptyList())
+                    handler.post { capNames = names }
                     // capturable_id 0 = first entry = primary display. Windows host => no uinput_support.
                     val config = """{"Config":{"capturable_id":$capId,"capture_cursor":$captureCursor,""" +
                         """"max_width":$maxW,"max_height":$maxH,"client_name":"native","frame_rate":$fps.0,""" +
@@ -357,6 +651,9 @@ class NativeStreamActivity : Activity() {
     private fun scheduleReconnect(from: WebSocket) = handler.post {
         if (stopping || from !== ws) return@post  // already retrying, or a stale listener
         ws = null
+        handler.removeCallbacks(pingTick)
+        rttMs = null
+        statsView.text = "reconnecting…"
         handler.postDelayed({
             if (stopping || isFinishing || isDestroyed) return@postDelayed
             restart()
@@ -370,8 +667,14 @@ class NativeStreamActivity : Activity() {
         ws?.close(1000, null)
         ws = null
         decoder?.release()
-        decoder = Decoder(surfaceView.holder.surface)
+        decoder = Decoder(surfaceView.holder.surface, ::onStats)
         connect(wsUrl)
+    }
+
+    /** Called on the decoder's render thread once a second. */
+    private fun onStats(fps: Int, decoded: Int, w: Int, h: Int) = handler.post {
+        val rtt = rttMs?.let { "$it ms" } ?: "-"
+        statsView.text = "$fps fps (dec $decoded) | ${w}x$h ${codec.uppercase()} | RTT $rtt"
     }
 
     private fun setupWindowFlags() {
@@ -415,7 +718,10 @@ class NativeStreamActivity : Activity() {
  * Owns the fMP4 byte accumulator, the box parser, the MediaCodec and the output-draining thread.
  * One instance per Surface; call [onBytes] with each WS binary chunk and [release] on teardown.
  */
-private class Decoder(initialSurface: android.view.Surface) {
+private class Decoder(
+    initialSurface: android.view.Surface,
+    private val onStats: (fps: Int, decoded: Int, w: Int, h: Int) -> Unit,
+) {
 
     private companion object {
         const val TAG = "WeylusNative"
@@ -684,8 +990,11 @@ private class Decoder(initialSurface: android.view.Surface) {
                 }
                 if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     val f = c.outputFormat
-                    width = f.getInteger(MediaFormat.KEY_WIDTH)
-                    height = f.getInteger(MediaFormat.KEY_HEIGHT)
+                    // KEY_WIDTH/HEIGHT include the decoder's block padding; the crop rect is the picture.
+                    width = if (f.containsKey("crop-right")) f.getInteger("crop-right") - f.getInteger("crop-left") + 1
+                        else f.getInteger(MediaFormat.KEY_WIDTH)
+                    height = if (f.containsKey("crop-bottom")) f.getInteger("crop-bottom") - f.getInteger("crop-top") + 1
+                        else f.getInteger(MediaFormat.KEY_HEIGHT)
                     Log.i(TAG, "Output format changed -> ${width}x${height}")
                 }
                 logPerfMaybe()
@@ -702,6 +1011,7 @@ private class Decoder(initialSurface: android.view.Surface) {
             val fps = ((r - renderedAtLastLog) * 1_000_000_000.0 / elapsed).toInt()
             val inRate = ((d - decodedAtLastLog) * 1_000_000_000.0 / elapsed).toInt()
             Log.i(PERF_TAG, "native_fps=$fps decoded=$inRate res=${width}x${height}")
+            onStats(fps, inRate, width, height)
             renderedAtLastLog = r
             decodedAtLastLog = d
             lastLogNs = now

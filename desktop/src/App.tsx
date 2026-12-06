@@ -6,9 +6,11 @@ import {
   getStatus,
   getQuality,
   getVirtualDisplay,
+  listDevices,
   startServer,
   stopServer,
   setQuality,
+  openDeviceApp,
   onDeviceChanged,
   onServerStatusChanged,
   defaultVideo,
@@ -45,10 +47,13 @@ export default function App() {
     setQ(q);
     setVd(vdOn);
 
-    const unlistenDev = await onDeviceChanged((d) => {
+    const applyDevices = (d: DeviceInfo[]) => {
       setDevices(d);
       if (!selected() && d.length) setSelected(d[0].serial);
-    });
+    };
+    const unlistenDev = await onDeviceChanged(applyDevices);
+    // A device plugged in before the panel subscribed emits no change event.
+    applyDevices(await listDevices());
     const unlistenSrv = await onServerStatusChanged(async () => setStatus(await getStatus()));
     onCleanup(() => {
       unlistenDev();
@@ -68,6 +73,23 @@ export default function App() {
       }
     } catch (err: any) {
       setServerError(typeof err === "string" ? err : err?.message ?? "Failed to start server");
+    }
+  };
+
+  const [opening, setOpening] = createSignal(false);
+  const [openError, setOpenError] = createSignal<string | null>(null);
+
+  const openApp = async () => {
+    const serial = selected();
+    if (!serial) return;
+    setOpening(true);
+    setOpenError(null);
+    try {
+      setStatus(await openDeviceApp(serial));
+    } catch (err: any) {
+      setOpenError(typeof err === "string" ? err : err?.message ?? "Failed to open the app");
+    } finally {
+      setOpening(false);
     }
   };
 
@@ -183,7 +205,17 @@ export default function App() {
                 {(d) => <option value={d.serial}>{d.label}</option>}
               </For>
             </select>
+            <Button
+              variant="primary"
+              disabled={opening() || current()?.state !== "device"}
+              onClick={openApp}
+            >
+              {opening() ? "Opening..." : "Open app"}
+            </Button>
           </Row>
+          <Show when={openError()}>
+            <div class="break-all py-2 text-xs text-err">{openError()}</div>
+          </Show>
         </Show>
       </Well>
       </div>
