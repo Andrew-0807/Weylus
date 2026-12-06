@@ -9,7 +9,9 @@
   - Other OSes → `UnsupportedPlatform`.
 - `idd_ipc.rs`: Windows virtual display control via the signed MTT VDD IddCx driver.
   - Named pipe `\\.\pipe\MTTVirtualDisplayPipe` communicates with the driver (`SETDISPLAYCOUNT 1`, `RELOAD_DRIVER`).
-  - `disable()` detaches the virtual display from the desktop with `ChangeDisplaySettingsExW`, with no elevation. The device stays plugged. See `docs/adr/0002-detach-virtual-display-without-elevation.md`.
+  - `disable()` detaches the virtual display from the desktop with `ChangeDisplaySettingsExW`, with no elevation. The device stays plugged.
+    Windows stranded in its former area move to the primary monitor (Windows leaves them off-screen). See `docs/adr/0002-detach-virtual-display-without-elevation.md`.
+  - The display's position relative to the primary persists in `<config>/weylus/virtual_display_position.json` across off/on cycles and device restarts. See `docs/adr/0006-remember-the-virtual-display-position.md`.
   - `enable()` attaches the display. Only when no virtual display source exists does it query the device (locale-independent problem code), re-enable a PnP-disabled node (elevated), and plug a display through the pipe.
   - `set_active_mode` is a no-op while the display is detached, and advertises a client refresh rate that the driver lacks.
   - Round trip verified by `cargo run -p weylus --example virtual_display_toggle`.

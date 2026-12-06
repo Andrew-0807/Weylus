@@ -52,12 +52,68 @@ fn main() {
     // enable() is idempotent and must not flash the desktop a second time.
     ok(virtual_display::enable(&VirtualDisplayConfig::default()));
 
-    if !was_enabled {
-        println!("restoring initial state (off)");
-        ok(virtual_display::disable());
-        settle();
+    // A window left on the virtual display must land on a real monitor once it is turned off.
+    weylus::capturable::captrs_capture::enable_dpi_awareness();
+    let probe = probe_window_on_virtual_display();
+    println!("disable() with a window on the virtual display");
+    ok(virtual_display::disable());
+    sleep(Duration::from_secs(3));
+    let on_screen = unsafe {
+        !winapi::um::winuser::MonitorFromWindow(probe as _, 0 /* DEFAULTTONULL */).is_null()
+    };
+    assert!(on_screen, "the window stayed off-screen after disable()");
+
+    if was_enabled {
+        println!("restoring initial state (on)");
+        ok(virtual_display::enable(&VirtualDisplayConfig::default()));
     }
     println!("PASS — toggle detaches and re-attaches the virtual display");
+}
+
+/// Open a window on the virtual display (which `enable()` places right of the real desktop) on a
+/// thread that pumps its messages, so other threads can move it. Returns the HWND as an integer.
+#[cfg(target_os = "windows")]
+fn probe_window_on_virtual_display() -> usize {
+    use winapi::um::winuser::*;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || unsafe {
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let x = GetSystemMetrics(SM_CXVIRTUALSCREEN) + GetSystemMetrics(SM_XVIRTUALSCREEN) - 700;
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW, // tiling window managers leave tool windows where they are
+            class.as_ptr(),
+            class.as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            x,
+            100,
+            600,
+            400,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        SetWindowPos(hwnd, std::ptr::null_mut(), x, 100, 600, 400, SWP_NOZORDER);
+        tx.send(hwnd as usize).unwrap();
+        let mut msg = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            DispatchMessageW(&msg);
+        }
+    });
+    let hwnd = rx.recv().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let monitor = unsafe { MonitorFromWindow(hwnd as _, MONITOR_DEFAULTTONULL) };
+    let primary = unsafe {
+        MonitorFromPoint(
+            winapi::shared::windef::POINT { x: 0, y: 0 },
+            MONITOR_DEFAULTTOPRIMARY,
+        )
+    };
+    assert!(
+        !monitor.is_null() && monitor != primary,
+        "probe window did not open on the virtual display (a tiling window manager may have moved it)"
+    );
+    hwnd
 }
 
 #[cfg(target_os = "windows")]

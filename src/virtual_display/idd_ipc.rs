@@ -44,6 +44,8 @@
 use std::io::Write;
 use std::os::windows::process::CommandExt;
 
+use winapi::shared::windef::RECT;
+
 use super::{elevate, VirtualDisplayConfig, VirtualDisplayResult};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -144,6 +146,30 @@ fn set_device_enabled(instance_id: &str, enable: bool) -> Result<(), String> {
     }
 }
 
+/// Restarts the device node with at most one UAC prompt.
+fn restart_device(instance_id: &str) -> Result<(), String> {
+    let restarted = std::process::Command::new("pnputil")
+        .args(["/restart-device", instance_id])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !restarted {
+        let id = elevate::ps_quote(instance_id);
+        let body = format!(
+            "Disable-PnpDevice -InstanceId {id} -Confirm:$false -ErrorAction Stop\n\
+             Enable-PnpDevice -InstanceId {id} -Confirm:$false -ErrorAction Stop\n\
+             $script:code = 0\n"
+        );
+        match elevate::run(&body) {
+            Ok(r) if r.code == Some(0) => {}
+            Ok(r) => return Err(format!("elevated restart failed: {}", r.output.trim())),
+            Err(e) => return Err(e),
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    Ok(())
+}
+
 /// Wait for the named pipe to become available after enabling the device.
 fn wait_for_pipe_ready(timeout: std::time::Duration) -> Result<(), String> {
     let start = std::time::Instant::now();
@@ -232,9 +258,11 @@ fn tag_u32s(s: &str, tag: &str) -> Vec<u32> {
 }
 
 /// Refresh rates the driver advertises for `width×height`: the global list (replicated to every
-/// resolution) plus the rate of each `<resolution>` block for that size.
+/// listed resolution) plus the rate of each `<resolution>` block for that size. Empty when the
+/// size has no block, because the global list applies only to listed resolutions.
 fn advertised_rates(xml: &str, width: u32, height: u32) -> Vec<u32> {
     let mut rates = tag_u32s(xml, "g_refresh_rate");
+    let globals = rates.len();
     let w_needle = format!("<width>{width}</width>");
     let h_needle = format!("<height>{height}</height>");
     let mut rest = xml;
@@ -248,6 +276,9 @@ fn advertised_rates(xml: &str, width: u32, height: u32) -> Vec<u32> {
             rates.extend(tag_u32s(block, "refresh_rate"));
         }
         rest = &block_start[end + "</resolution>".len()..];
+    }
+    if rates.len() == globals {
+        rates.clear();
     }
     rates
 }
@@ -357,9 +388,11 @@ fn ensure_resolution(config: &VirtualDisplayConfig) -> bool {
     // until the PnP device restarts, and until then every switch to it is rejected with
     // DISP_CHANGE_BADPARAM no matter how long we wait (verified against 10 s of retries).
     if let Ok(Some(dev)) = query_mtt_device() {
-        if set_device_enabled(&dev.instance_id, false).is_ok() {
-            let _ = set_device_enabled(&dev.instance_id, true);
-            let _ = wait_for_pipe_ready(std::time::Duration::from_secs(5));
+        match restart_device(&dev.instance_id) {
+            Ok(()) => {
+                let _ = wait_for_pipe_ready(std::time::Duration::from_secs(5));
+            }
+            Err(e) => tracing::warn!("virtual display restart failed: {e}"),
         }
     }
     true
@@ -419,9 +452,12 @@ pub fn enable(config: &VirtualDisplayConfig) -> VirtualDisplayResult {
         }
     }
 
-    // Attach every detached virtual source to the right of the real desktop. Detached sources
-    // report no position, so we place them ourselves rather than trusting a stale registry entry.
-    let x = real_desktop_right_edge();
+    // Detached sources report no position, so place them where the user last had the display,
+    // else to the right of the real desktop. The saved spot is primary-relative: the primary
+    // monitor's top-left is always the desktop origin.
+    let (x, y) = load_position()
+        .map(|saved| restore_origin(&saved, config.width, config.height))
+        .unwrap_or((real_desktop_right_edge(), 0));
     for (device, _) in &sources {
         let rc = attach(
             device,
@@ -429,7 +465,7 @@ pub fn enable(config: &VirtualDisplayConfig) -> VirtualDisplayResult {
             config.height,
             config.refresh_rate,
             x,
-            0,
+            y,
         );
         if rc != 0 {
             return VirtualDisplayResult::Error(format!(
@@ -466,6 +502,14 @@ pub fn disable() -> VirtualDisplayResult {
     if attached.is_empty() {
         return VirtualDisplayResult::Success("Virtual display is already off.".to_string());
     }
+    // Read before detaching: a detached source reports no position.
+    let former: Vec<RECT> = attached
+        .iter()
+        .filter_map(|(d, _)| source_rect(d))
+        .collect();
+    if let Some(r) = former.first() {
+        save_position(r);
+    }
     for (device, _) in &attached {
         let rc = detach(device);
         if rc != 0 {
@@ -480,7 +524,144 @@ pub fn disable() -> VirtualDisplayResult {
             "applying the display topology change failed (rc={rc})"
         ));
     }
+    rescue_windows(former);
     VirtualDisplayResult::Success("Virtual display disabled.".to_string())
+}
+
+/// Desktop rectangle of an attached display source, in physical pixels.
+fn source_rect(device: &[u16; 32]) -> Option<RECT> {
+    use winapi::um::wingdi::DEVMODEW;
+    use winapi::um::winuser::{EnumDisplaySettingsW, ENUM_CURRENT_SETTINGS};
+    unsafe {
+        let mut dm: DEVMODEW = std::mem::zeroed();
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        if EnumDisplaySettingsW(device.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) == 0 {
+            return None;
+        }
+        let p = dm.u1.s2().dmPosition;
+        Some(RECT {
+            left: p.x,
+            top: p.y,
+            right: p.x + dm.dmPelsWidth as i32,
+            bottom: p.y + dm.dmPelsHeight as i32,
+        })
+    }
+}
+
+/// `<config>/weylus/virtual_display_position.json`: the display's last desktop rectangle as
+/// `[left, top, right, bottom]`, so [`enable`] can put it back where the user arranged it.
+fn position_path() -> Option<std::path::PathBuf> {
+    let mut p = dirs::config_dir()?;
+    p.push("weylus");
+    p.push("virtual_display_position.json");
+    Some(p)
+}
+
+/// Save the attached virtual display's rectangle. Best effort: a failure only loses the spot.
+fn save_position(r: &RECT) {
+    let Some(path) = position_path() else { return };
+    let json = serde_json::json!([r.left, r.top, r.right, r.bottom]).to_string();
+    let res = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|_| std::fs::write(&path, json));
+    if let Err(e) = res {
+        tracing::warn!("failed to save virtual display position: {e}");
+    }
+}
+
+fn load_position() -> Option<RECT> {
+    let text = std::fs::read_to_string(position_path()?).ok()?;
+    let [left, top, right, bottom]: [i32; 4] = serde_json::from_str(&text).ok()?;
+    Some(RECT {
+        left,
+        top,
+        right,
+        bottom,
+    })
+}
+
+/// Top-left for a `width×height` display going back to the `saved` spot. A display that sat left
+/// of or above the primary keeps its right or bottom edge, so it still touches the primary when
+/// its mode has changed size.
+fn restore_origin(saved: &RECT, width: u32, height: u32) -> (i32, i32) {
+    let x = if saved.right <= 0 {
+        saved.right - width as i32
+    } else {
+        saved.left
+    };
+    let y = if saved.bottom <= 0 {
+        saved.bottom - height as i32
+    } else {
+        saved.top
+    };
+    (x, y)
+}
+
+/// Move windows stranded in the detached display's former area onto the primary monitor. Windows
+/// does not do this for a detached (still plugged) IddCx monitor, and apps such as Edge restore
+/// their saved position on the display change, so several passes catch the late moves.
+fn rescue_windows(former: Vec<RECT>) {
+    if former.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        for delay_ms in [0u64, 300, 1000, 2500] {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            unsafe {
+                winapi::um::winuser::EnumWindows(
+                    Some(rescue_window),
+                    &former as *const Vec<RECT> as isize,
+                );
+            }
+        }
+    });
+}
+
+unsafe extern "system" fn rescue_window(hwnd: winapi::shared::windef::HWND, lparam: isize) -> i32 {
+    use winapi::shared::windef::POINT;
+    use winapi::um::winuser::*;
+    let former = &*(lparam as *const Vec<RECT>);
+    if IsWindowVisible(hwnd) == 0
+        || IsIconic(hwnd) != 0
+        || !MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).is_null()
+    {
+        return 1;
+    }
+    let mut win: RECT = std::mem::zeroed();
+    let mut mi: MONITORINFO = std::mem::zeroed();
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    let primary = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+    if GetWindowRect(hwnd, &mut win) == 0 || GetMonitorInfoW(primary, &mut mi) == 0 {
+        return 1;
+    }
+    // shortcut: a maximized window is moved and resized, not re-maximized; use
+    // SetWindowPlacement if one ends up with a stale maximized state.
+    if let Some((x, y, w, h)) = rescue_rect(&win, former, &mi.rcWork) {
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            x,
+            y,
+            w,
+            h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    1
+}
+
+/// Where a window overlapping one of the `former` display areas lands in `work`: same offset from
+/// the top-left corner, shrunk and clamped to fit. `None` for windows that never were there.
+fn rescue_rect(win: &RECT, former: &[RECT], work: &RECT) -> Option<(i32, i32, i32, i32)> {
+    let from = former.iter().find(|f| {
+        win.left < f.right && win.right > f.left && win.top < f.bottom && win.bottom > f.top
+    })?;
+    let w = (win.right - win.left).min(work.right - work.left);
+    let h = (win.bottom - win.top).min(work.bottom - work.top);
+    let x = (work.left + win.left - from.left).clamp(work.left, work.right - w);
+    let y = (work.top + win.top - from.top).clamp(work.top, work.bottom - h);
+    Some((x, y, w, h))
 }
 
 /// Whether a virtual display is currently attached to the desktop. A PnP-disabled device has no
@@ -651,6 +832,15 @@ pub fn set_active_mode(width: u32, height: u32, refresh_rate: u32) -> VirtualDis
         );
     }
 
+    // Advertising a mode can restart the device and re-attach it through `enable`, which reads
+    // the saved spot, so record where the user has the display first.
+    if let Some(r) = virtual_display_sources()
+        .iter()
+        .find(|(_, attached)| *attached)
+        .and_then(|(d, _)| source_rect(d))
+    {
+        save_position(&r);
+    }
     // The mode must be advertised before the switch will take (else DISP_CHANGE_BADMODE).
     let reloaded = ensure_resolution(&VirtualDisplayConfig {
         width,
@@ -739,6 +929,49 @@ unsafe fn change_display_mode(
 mod tests {
     use super::*;
 
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    /// A window stranded on the detached display keeps its offset and fits the primary work area.
+    #[test]
+    fn rescue_moves_only_windows_from_the_former_display() {
+        let former = [rect(2560, 0, 4480, 1080)];
+        let work = rect(0, 0, 2560, 1400);
+        let moved = rescue_rect(&rect(2660, 100, 3460, 700), &former, &work);
+        assert_eq!(moved, Some((100, 100, 800, 600)));
+        // Larger than the work area: shrunk and pinned to its corner.
+        let big = rescue_rect(&rect(2500, -10, 5600, 2000), &former, &work);
+        assert_eq!(big, Some((0, 0, 2560, 1400)));
+        // Off-screen elsewhere (a parked helper window): left alone.
+        assert_eq!(
+            rescue_rect(&rect(-5000, 0, -4000, 500), &former, &work),
+            None
+        );
+    }
+
+    /// Right or below the primary keeps the top-left; left or above keeps the touching edge.
+    #[test]
+    fn restores_the_saved_spot_for_any_size() {
+        assert_eq!(
+            restore_origin(&rect(2560, 300, 4480, 1380), 2560, 1600),
+            (2560, 300)
+        );
+        assert_eq!(
+            restore_origin(&rect(-1920, 0, 0, 1080), 2560, 1600),
+            (-2560, 0)
+        );
+        assert_eq!(
+            restore_origin(&rect(100, -1080, 2020, 0), 1920, 1200),
+            (100, -1200)
+        );
+    }
+
     /// The mode list must stay under the driver's ceiling; past it MttVDD creates no monitor.
     #[test]
     fn trims_the_oldest_resolutions() {
@@ -802,6 +1035,7 @@ mod tests {
             <resolution><width>800</width><height>600</height><refresh_rate>30</refresh_rate></resolution>";
         let rates = advertised_rates(xml, 1920, 1080);
         assert_eq!(rates, vec![60, 120, 180]);
+        assert!(advertised_rates(xml, 2040, 1440).is_empty());
         assert_eq!(choose_rate(&rates, 180), 180);
         assert_eq!(choose_rate(&rates, 240), 180);
         assert_eq!(choose_rate(&rates, 90), 60); // tie goes to the lower rate
