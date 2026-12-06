@@ -21,6 +21,7 @@ class IdleWatcher(
     private val handler = Handler(Looper.getMainLooper())
     private var lastInteraction = SystemClock.elapsedRealtime()
     private var idle = false
+    val isIdle: Boolean get() = idle
 
     private val poll = object : Runnable {
         override fun run() {

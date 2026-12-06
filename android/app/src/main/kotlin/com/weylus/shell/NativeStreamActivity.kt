@@ -166,7 +166,7 @@ class NativeStreamActivity : Activity() {
         setupWindowFlags()
         PerfMode.apply(this)
         idleWatcher.start()
-        powerSaveReceiver = PerfMode.watchPowerSave(this) { }
+        powerSaveReceiver = PerfMode.watchPowerSave(this, { idleWatcher.isIdle }) { }
 
         // Launcher start has no `url` extra: reuse the address MainActivity remembered, else hand
         // off to MainActivity, which owns the address dialog (we have no equivalent).
@@ -535,6 +535,8 @@ class NativeStreamActivity : Activity() {
     override fun onResume() {
         super.onResume()
         PerfMode.apply(this)
+        // Bringing the app back counts as interaction: restart the idle countdown from the pinned state.
+        idleWatcher.touch()
         // Coming back from sleep the socket is usually already dead; don't sit out the backoff.
         // decoder == null means onCreate's surfaceCreated hasn't run yet, which does the first connect.
         if (ws == null && decoder != null && !stopping) {

@@ -59,10 +59,10 @@ object PerfMode {
      * not resume the activity, so `onResume` alone would leave the hints stale for the whole
      * session. Returns the receiver to unregister in `onDestroy`.
      */
-    fun watchPowerSave(activity: Activity, listener: Listener): BroadcastReceiver {
+    fun watchPowerSave(activity: Activity, isIdle: () -> Boolean, listener: Listener): BroadcastReceiver {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
-                apply(activity)
+                apply(activity, isIdle())
                 listener.onPowerSaveChanged(isPowerSaving(activity))
             }
         }

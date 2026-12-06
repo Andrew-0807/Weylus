@@ -62,7 +62,7 @@ class MainActivity : Activity() {
         idleWatcher.start()
         // Battery saver is toggled from the shade, which never resumes us — watch the broadcast
         // and push the new state into the web client so the stream drops too, not just the panel.
-        powerSaveReceiver = PerfMode.watchPowerSave(this) { saving -> pushBatterySaver(saving) }
+        powerSaveReceiver = PerfMode.watchPowerSave(this, { idleWatcher.isIdle }) { saving -> pushBatterySaver(saving) }
 
         val targetUrl = resolveTargetUrl(intent)
         if (!targetUrl.isNullOrEmpty()) {
@@ -92,6 +92,8 @@ class MainActivity : Activity() {
         super.onResume()
         // Re-assert the hints so they survive config changes / display topology changes.
         PerfMode.apply(this)
+        // Bringing the app back counts as interaction: restart the idle countdown from the pinned state.
+        idleWatcher.touch()
     }
 
     override fun onDestroy() {
