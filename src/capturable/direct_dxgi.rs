@@ -10,6 +10,7 @@ use winapi::shared::dxgi::{
 #[cfg(target_os = "windows")]
 use winapi::shared::dxgi1_2::{
     IDXGIOutput1, IDXGIOutputDuplication, IID_IDXGIOutput1, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO,
 };
 #[cfg(target_os = "windows")]
 use winapi::shared::dxgiformat::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -43,9 +44,12 @@ pub struct DirectDxgiCapturer {
     acquired_tex: Option<ComPtr<ID3D11Texture2D>>,
     outstanding: bool,
     // Cursor overlay (zero-copy + visible cursor): DXGI duplication excludes the OS cursor, so when
-    // cursor capture is on we copy the desktop into this owned GDI-compatible texture and draw the
-    // cursor onto it with DrawIconEx (all on the GPU). Reused across frames; sized to the output.
+    // cursor capture is on we copy the desktop into this owned texture and draw the cursor onto it
+    // with shaders. It stays GDI-compatible for the DrawIconEx fallback. Sized to the output.
     cursor_tex: Option<ComPtr<ID3D11Texture2D>>,
+    gpu_cursor: Option<super::gpu_cursor::GpuCursor>,
+    // Set when the shader pipeline failed, so it is not rebuilt on every frame.
+    gpu_cursor_failed: bool,
     // Output's desktop origin (physical px, DPI-aware) for translating the global cursor position.
     out_left: i32,
     out_top: i32,
@@ -79,6 +83,8 @@ impl DirectDxgiCapturer {
             acquired_tex: None,
             outstanding: false,
             cursor_tex: None,
+            gpu_cursor: None,
+            gpu_cursor_failed: false,
             out_left: 0,
             out_top: 0,
             last_init_attempt: None,
@@ -227,6 +233,10 @@ impl DirectDxgiCapturer {
                 return false;
             }
 
+            // These belong to the previous device and output size.
+            self.cursor_tex = None;
+            self.gpu_cursor = None;
+            self.gpu_cursor_failed = false;
             self.device = Some(device);
             self.context = Some(context);
             self.duplication = Some(duplication);
@@ -338,6 +348,9 @@ impl DirectDxgiCapturer {
                 if hr < 0 || resource_ptr.is_null() {
                     return Ok(None);
                 }
+                if draw_cursor {
+                    self.update_gpu_cursor(&dupl, &frame_info);
+                }
                 // Pointer-only update: the desktop image is unchanged, so encoding it would send a
                 // duplicate frame. Only worth capturing when we composite the cursor ourselves.
                 if skip_cursor_only(
@@ -375,7 +388,13 @@ impl DirectDxgiCapturer {
                             context.CopyResource(owned.as_raw() as *mut _, tex.as_raw() as *mut _);
                         }
                         dupl.ReleaseFrame();
-                        self.draw_cursor_gdi(&owned);
+                        let drawn = match (self.gpu_cursor.as_ref(), self.context.as_ref()) {
+                            (Some(cursor), Some(context)) => cursor.draw(context),
+                            _ => false,
+                        };
+                        if !drawn {
+                            self.draw_cursor_gdi(&owned);
+                        }
                         return Ok(Some(owned.as_raw() as *mut std::ffi::c_void));
                     }
                     // Overlay texture unavailable: fall through to the plain hold path (no cursor).
@@ -386,6 +405,59 @@ impl DirectDxgiCapturer {
                 self.acquired_tex = Some(tex);
                 self.outstanding = true;
                 return Ok(Some(raw));
+            }
+        }
+    }
+
+    /// Feeds this frame's pointer position and any new shape to the shader cursor, building its
+    /// pipeline on first use. Must run before the frame is released.
+    unsafe fn update_gpu_cursor(
+        &mut self,
+        dupl: &ComPtr<IDXGIOutputDuplication>,
+        info: &DXGI_OUTDUPL_FRAME_INFO,
+    ) {
+        if self.gpu_cursor.is_none() && !self.gpu_cursor_failed {
+            let target = self.ensure_cursor_tex();
+            self.gpu_cursor = match (self.device.as_ref(), target) {
+                (Some(device), Some(target)) => {
+                    super::gpu_cursor::GpuCursor::new(device, target.as_raw())
+                }
+                _ => None,
+            };
+            self.gpu_cursor_failed = self.gpu_cursor.is_none();
+            if self.gpu_cursor_failed {
+                tracing::warn!("GPU cursor unavailable; using the GDI cursor path.");
+            }
+        }
+        let (Some(cursor), Some(device)) = (self.gpu_cursor.as_mut(), self.device.as_ref()) else {
+            return;
+        };
+        if *info.LastMouseUpdateTime.QuadPart() != 0 {
+            cursor.set_position(
+                info.PointerPosition.Position.x,
+                info.PointerPosition.Position.y,
+                info.PointerPosition.Visible != 0,
+            );
+        }
+        if info.PointerShapeBufferSize > 0 {
+            let mut buf = vec![0u8; info.PointerShapeBufferSize as usize];
+            let mut required = 0;
+            let mut shape: DXGI_OUTDUPL_POINTER_SHAPE_INFO = zeroed();
+            if dupl.GetFramePointerShape(
+                info.PointerShapeBufferSize,
+                buf.as_mut_ptr() as *mut _,
+                &mut required,
+                &mut shape,
+            ) >= 0
+            {
+                cursor.set_shape(
+                    device,
+                    shape.Type,
+                    shape.Width,
+                    shape.Height,
+                    shape.Pitch,
+                    &buf,
+                );
             }
         }
     }

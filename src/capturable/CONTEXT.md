@@ -6,6 +6,7 @@
 - `mod.rs` — trait defs (`Capturable`, `Recorder`, `BoxCloneCapturable`), `Geometry` enum, and `get_capturables()` which enumerates displays for the active OS. Key entry point.
 - `captrs_capture.rs` — **Windows** desktop capture via `captrs` (DXGI Desktop Duplication fallback). `CaptrsCapturable`/`CaptrsRecorder`; also `enable_dpi_awareness()` called from main.
 - `direct_dxgi.rs` — **Windows** Direct DXGI zero-copy GPU capture pipeline (`DirectDxgiCapturable`/`DirectDxgiRecorder`). Provides `capture_gpu` texture sharing.
+- `gpu_cursor.rs` — **Windows** shader cursor for the zero-copy path. Uses Desktop Duplication's pointer shape and position, with the GDI cursor as its fallback.
 - `win_ctx.rs` — **Windows** DXGI output enumeration (`WinCtx::get_outputs`, union rect of all monitors). Feeds both capture and `virtual_display::detect`.
 
 ## How it fits

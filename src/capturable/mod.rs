@@ -8,6 +8,8 @@ pub mod captrs_capture;
 #[cfg(target_os = "windows")]
 pub mod direct_dxgi;
 #[cfg(target_os = "windows")]
+pub mod gpu_cursor;
+#[cfg(target_os = "windows")]
 pub mod win_ctx;
 /// A GPU-resident captured frame for the zero-copy encode path (Windows DXGI + NVENC). Carries a
 /// raw `ID3D11Texture2D*` valid until the next `capture_gpu` call on the same recorder.
