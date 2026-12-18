@@ -18,11 +18,6 @@ fn compile_typescript() {
     for (program, args) in candidates {
         match Command::new(program).args(*args).status() {
             Ok(status) if status.success() => return,
-            // npx without typescript installed fails too; that is "no compiler", not a TS error.
-            Ok(_) if *program != candidates[0].0 && Path::new("www/static/lib.js").exists() => {
-                last_err = Some(format!("{program} could not run tsc"));
-                break;
-            }
             Ok(status) => {
                 match status.code() {
                     Some(code) => println!("cargo:warning={program} failed with exitcode: {code}"),
@@ -34,16 +29,10 @@ fn compile_typescript() {
             Err(err) => last_err = Some(format!("{program}: {err}")),
         }
     }
-    let msg = format!(
-        "TypeScript compiler not available ({}). Install it with `npm i -g typescript`.",
+    println!(
+        "cargo:warning=Failed to run the TypeScript compiler ({}). Install it with `npm i -g typescript`.",
         last_err.unwrap_or_default()
     );
-    // A fresh clone has the committed lib.js; building with it beats failing the whole build.
-    if Path::new("www/static/lib.js").exists() {
-        println!("cargo:warning={msg} Using the committed www/static/lib.js, which may be stale.");
-        return;
-    }
-    println!("cargo:warning={msg}");
     std::process::exit(1);
 }
 
