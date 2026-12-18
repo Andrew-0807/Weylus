@@ -216,7 +216,7 @@ fn open_session(capture_cursor: bool, token_file: &str) -> Result<PortalSession,
 }
 
 /// Encoder backends, best first. Each entry: (encoder element, upload/convert/scale chain with
-/// `{caps}` for the output-size caps and `{rate}` for the declared frame rate, encoder properties).
+/// `{caps}` for the output-size caps, encoder properties).
 const H264: &[(&str, &str, &str)] = &[
     // NVENC. GL imports the DMA-BUF and converts to NV12 on the GPU; NVENC reads GL memory via
     // CUDA interop. (cudaconvertscale needs NVRTC, which a plain driver install lacks.)
@@ -224,22 +224,22 @@ const H264: &[(&str, &str, &str)] = &[
     // when downscaling.
     (
         "nvh264enc",
-        "glupload ! glcolorconvert ! {glscale}video/x-raw(memory:GLMemory),format=NV12{rate}",
+        "glupload ! glcolorconvert ! {glscale}video/x-raw(memory:GLMemory),format=NV12",
         "preset=p1 tune=ultra-low-latency rc-mode=cbr bframes=0 rc-lookahead=0 zerolatency=true aud=false gop-size={gop} bitrate={kbps}",
     ),
     (
         "vah264lpenc",
-        "vapostproc ! video/x-raw(memory:VAMemory),format=NV12{caps}{rate}",
+        "vapostproc ! video/x-raw(memory:VAMemory),format=NV12{caps}",
         "rate-control=cbr b-frames=0 target-usage=7 key-int-max={gop} bitrate={kbps}",
     ),
     (
         "vah264enc",
-        "vapostproc ! video/x-raw(memory:VAMemory),format=NV12{caps}{rate}",
+        "vapostproc ! video/x-raw(memory:VAMemory),format=NV12{caps}",
         "rate-control=cbr b-frames=0 target-usage=7 key-int-max={gop} bitrate={kbps}",
     ),
     (
         "x264enc",
-        "videoconvertscale ! video/x-raw,format=I420{caps}{rate}",
+        "videoconvertscale ! video/x-raw,format=I420{caps}",
         "tune=zerolatency speed-preset=ultrafast bframes=0 key-int-max={gop} bitrate={kbps}",
     ),
 ];
@@ -247,22 +247,22 @@ const H264: &[(&str, &str, &str)] = &[
 const H265: &[(&str, &str, &str)] = &[
     (
         "nvh265enc",
-        "glupload ! glcolorconvert ! {glscale}video/x-raw(memory:GLMemory),format=NV12{rate}",
+        "glupload ! glcolorconvert ! {glscale}video/x-raw(memory:GLMemory),format=NV12",
         "preset=p1 tune=ultra-low-latency rc-mode=cbr bframes=0 rc-lookahead=0 zerolatency=true aud=false gop-size={gop} bitrate={kbps}",
     ),
     (
         "vah265lpenc",
-        "vapostproc ! video/x-raw(memory:VAMemory),format=NV12{caps}{rate}",
+        "vapostproc ! video/x-raw(memory:VAMemory),format=NV12{caps}",
         "rate-control=cbr b-frames=0 target-usage=7 key-int-max={gop} bitrate={kbps}",
     ),
     (
         "vah265enc",
-        "vapostproc ! video/x-raw(memory:VAMemory),format=NV12{caps}{rate}",
+        "vapostproc ! video/x-raw(memory:VAMemory),format=NV12{caps}",
         "rate-control=cbr b-frames=0 target-usage=7 key-int-max={gop} bitrate={kbps}",
     ),
     (
         "x265enc",
-        "videoconvertscale ! video/x-raw,format=I420{caps}{rate}",
+        "videoconvertscale ! video/x-raw,format=I420{caps}",
         "tune=zerolatency speed-preset=ultrafast key-int-max={gop} bitrate={kbps}",
     ),
 ];
@@ -335,8 +335,15 @@ impl PortalRecorder {
         });
         let (ow, oh) = out.unwrap_or(native);
         let kbps = peak_bitrate_cap(ow as u32, oh as u32, params.usb_link) / 1000;
+        // Pace at the source: ask the compositor for at most `fps` in the PipeWire format, so
+        // excess frames are never captured; NVENC's rate control then budgets from this
+        // max-framerate (PipeWire's own rate is a variable 0/1). Measured on a 90 Hz output: no
+        // drops, p99 12.6 ms. videorate as the limiter dropped ~10% of frames on timestamp jitter
+        // in every mode tried, so it is not used.
+        // shortcut: xdph paces roughly below the output refresh (45 asked -> ~57 delivered); add
+        // a credit-based pad-probe pacer if a hard cap under the refresh is ever needed.
         let rate = if params.fps > 0 {
-            format!("videorate drop-only=true max-rate={} ! ", params.fps)
+            format!("video/x-raw(ANY),max-framerate={}/1 ! ", params.fps)
         } else {
             String::new()
         };
@@ -358,25 +365,13 @@ impl PortalRecorder {
              appsink name=sink sync=false max-buffers=1 drop=false enable-last-sample=false",
             fd = self.session.fd.as_raw_fd(),
             node = self.session.node,
-            // PipeWire reports a variable rate (0/1); without a declared rate the encoder's CBR
-            // budgets per frame for a default fps and overshoots the bitrate cap ~2x at 60fps.
-            chain = chain
-                .replace("{caps}", &caps)
-                .replace(
-                    "{rate}",
-                    &if params.fps > 0 {
-                        format!(",framerate={}/1", params.fps)
-                    } else {
-                        String::new()
-                    },
-                )
-                .replace(
-                    "{glscale}",
-                    &out.map_or(String::new(), |_| format!(
-                        "video/x-raw(memory:GLMemory),format=RGBA ! glcolorscale ! \
+            chain = chain.replace("{caps}", &caps).replace(
+                "{glscale}",
+                &out.map_or(String::new(), |_| format!(
+                    "video/x-raw(memory:GLMemory),format=RGBA ! glcolorscale ! \
                      video/x-raw(memory:GLMemory),format=RGBA{caps} ! glcolorconvert ! "
-                    )),
-                ),
+                )),
+            ),
             props = props
                 .replace("{gop}", &gop_frames(params.usb_link).to_string())
                 .replace("{kbps}", &kbps.to_string()),
@@ -521,8 +516,12 @@ mod tests {
                 usb_link: true,
                 max_width: 4096,
                 max_height: 2160,
-                fps: 60,
+                fps: std::env::var("WEYLUS_TEST_FPS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(60),
             };
+            let mut gaps: Vec<Duration> = vec![];
             let path = std::env::temp_dir().join(format!("weylus-live-{hevc}.mp4"));
             let file = std::rc::Rc::new(std::cell::RefCell::new(
                 std::fs::File::create(&path).unwrap(),
@@ -541,6 +540,7 @@ mod tests {
                 };
                 if frames > 0 {
                     max_gap = max_gap.max(last.elapsed());
+                    gaps.push(last.elapsed());
                 }
                 last = Instant::now();
                 if enc.is_none() {
@@ -563,6 +563,15 @@ mod tests {
                 frames as f64 / 5.0,
                 bytes.get() / 1024
             );
+            gaps.sort();
+            if !gaps.is_empty() {
+                let pct = |p: f64| gaps[((gaps.len() - 1) as f64 * p) as usize];
+                println!(
+                    "frame interval: p50 {:?}, p99 {:?} ({params:?})",
+                    pct(0.5),
+                    pct(0.99)
+                );
+            }
             assert!(frames > 0 && bytes.get() > 0);
             drop(enc);
             // An independent decoder must read every frame back.
