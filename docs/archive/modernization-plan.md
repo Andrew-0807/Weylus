@@ -213,7 +213,7 @@ When spawning a feature agent, the orchestrator should hand it a prompt shaped l
 - All phases 1–4 merged to `master`, gate green on Windows + Linux.
 - Phase 5 driver delivered as a documented sub-project with app-side integration behind a
   clearly labeled (experimental) toggle.
-- `Readme.md` updated with new UI, USB usage, and second-display instructions.
+- `README.md` updated with new UI, USB usage, and second-display instructions.
 - No regression in latency or existing feature set; access-code auth still enforced.
 
 ---
