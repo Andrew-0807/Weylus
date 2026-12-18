@@ -173,7 +173,8 @@ pub fn set_mode(width: u32, height: u32, refresh_rate: u32) -> VirtualDisplayRes
     if (cur.px_w, cur.px_h) == (width, height) {
         return VirtualDisplayResult::Success("Mode unchanged.".into());
     }
-    match hypr_set_mode(width, height, refresh_rate) {
+    let position = format!("{}x{}", cur.x as i64, cur.y as i64);
+    match hypr_set_mode(width, height, refresh_rate, &position) {
         Ok(()) => VirtualDisplayResult::Success(format!("{width}x{height}@{refresh_rate}")),
         Err(e) => VirtualDisplayResult::Error(e),
     }
@@ -455,13 +456,38 @@ fn hypr_virtual_attached() -> bool {
         .any(|m| m.name == HYPR_VIRTUAL_OUTPUT)
 }
 
+/// Where the user last had the virtual output (ADR 0006 on Hyprland): saved when it is removed,
+/// reused when it is created again, so the tablet stays on the side of the desk it sits on.
 #[cfg(target_os = "linux")]
-fn hypr_set_mode(width: u32, height: u32, refresh_rate: u32) -> Result<(), String> {
+fn hypr_position_file() -> Option<std::path::PathBuf> {
+    dirs::config_dir().map(|d| d.join("weylus").join("hypr_virtual_position"))
+}
+
+/// The output's current layout position as Hyprland's `XxY`, if it is attached.
+#[cfg(target_os = "linux")]
+fn hypr_current_position() -> Option<String> {
+    hypr_monitors()
+        .into_iter()
+        .find(|m| m.name == HYPR_VIRTUAL_OUTPUT)
+        .map(|m| format!("{}x{}", m.x as i64, m.y as i64))
+}
+
+#[cfg(target_os = "linux")]
+fn hypr_saved_position() -> Option<String> {
+    let s = std::fs::read_to_string(hypr_position_file()?).ok()?;
+    let s = s.trim();
+    // Only `<int>x<int>` goes into the Lua string below.
+    let (x, y) = s.split_once('x')?;
+    (x.parse::<i64>().is_ok() && y.parse::<i64>().is_ok()).then(|| s.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn hypr_set_mode(width: u32, height: u32, refresh_rate: u32, position: &str) -> Result<(), String> {
     // Hyprland 0.57+ is configured in Lua; `hyprctl keyword monitor` no longer exists.
     hyprctl(&[
         "eval",
         &format!(
-            "hl.monitor({{ output = \"{HYPR_VIRTUAL_OUTPUT}\", mode = \"{width}x{height}@{refresh_rate}\", position = \"auto-right\", scale = 1 }})"
+            "hl.monitor({{ output = \"{HYPR_VIRTUAL_OUTPUT}\", mode = \"{width}x{height}@{refresh_rate}\", position = \"{position}\", scale = 1 }})"
         ),
     ])
     .map(|_| ())
@@ -470,14 +496,19 @@ fn hypr_set_mode(width: u32, height: u32, refresh_rate: u32) -> Result<(), Strin
 #[cfg(target_os = "linux")]
 fn enable_impl(config: &VirtualDisplayConfig) -> VirtualDisplayResult {
     let (w, h) = snap_mode(config.width, config.height);
-    if !hypr_virtual_attached() {
-        if let Err(e) = hyprctl(&["output", "create", "headless", HYPR_VIRTUAL_OUTPUT]) {
-            return VirtualDisplayResult::Error(e);
+    // Already attached: keep wherever it is now. New: where it was last, else right of the desk.
+    let position = match hypr_current_position() {
+        Some(p) => p,
+        None => {
+            if let Err(e) = hyprctl(&["output", "create", "headless", HYPR_VIRTUAL_OUTPUT]) {
+                return VirtualDisplayResult::Error(e);
+            }
+            hypr_saved_position().unwrap_or_else(|| "auto-right".into())
         }
-    }
-    match hypr_set_mode(w, h, config.refresh_rate) {
+    };
+    match hypr_set_mode(w, h, config.refresh_rate, &position) {
         Ok(()) => VirtualDisplayResult::Success(format!(
-            "Virtual display {HYPR_VIRTUAL_OUTPUT} at {w}x{h}@{}",
+            "Virtual display {HYPR_VIRTUAL_OUTPUT} at {w}x{h}@{} ({position})",
             config.refresh_rate
         )),
         Err(e) => VirtualDisplayResult::Error(e),
@@ -486,8 +517,12 @@ fn enable_impl(config: &VirtualDisplayConfig) -> VirtualDisplayResult {
 
 #[cfg(target_os = "linux")]
 fn disable_impl() -> VirtualDisplayResult {
-    if !hypr_virtual_attached() {
+    let Some(position) = hypr_current_position() else {
         return VirtualDisplayResult::Success("No virtual display attached.".into());
+    };
+    if let Some(p) = hypr_position_file() {
+        let _ = std::fs::create_dir_all(p.parent().unwrap());
+        let _ = std::fs::write(p, &position);
     }
     match hyprctl(&["output", "remove", HYPR_VIRTUAL_OUTPUT]) {
         Ok(_) => VirtualDisplayResult::Success(format!("Removed {HYPR_VIRTUAL_OUTPUT}")),

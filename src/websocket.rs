@@ -7,7 +7,7 @@ use std::sync::{mpsc, Arc};
 use std::thread::{spawn, JoinHandle};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::channel;
-use tracing::{error, trace, warn};
+use tracing::{debug, error, trace, warn};
 
 use crate::capturable::{get_capturables, Capturable, Recorder};
 #[allow(unused_imports)]
@@ -403,6 +403,9 @@ fn handle_video<S: WeylusSender + Clone + 'static>(
     // Decided on each Start; cleared if the zero-copy encoder fails to open (→ CPU fallback).
     #[allow(unused_mut)]
     let mut gpu_mode = false;
+    // Linux: frames sent since `rate_since`, logged at debug level every 2 s.
+    #[cfg(target_os = "linux")]
+    let (mut rate_frames, mut rate_since) = (0u32, Instant::now());
 
     loop {
         // Wait for either a command or the next capture deadline. A plain timed recv sleeps in
@@ -574,6 +577,17 @@ fn handle_video<S: WeylusSender + Clone + 'static>(
                 }));
             }
             video_encoder.as_mut().unwrap().push(&frame);
+            rate_frames += 1;
+            if rate_since.elapsed() >= Duration::from_secs(2) {
+                debug!(
+                    "video out: {:.1} fps, {}x{} {:?}",
+                    rate_frames as f64 / rate_since.elapsed().as_secs_f64(),
+                    frame.width,
+                    frame.height,
+                    frame.codec
+                );
+                (rate_frames, rate_since) = (0, Instant::now());
+            }
             #[cfg(feature = "instrumentation")]
             {
                 metrics.record_encode(0.0, frame.data.len(), 0);

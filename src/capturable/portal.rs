@@ -122,7 +122,7 @@ impl Capturable for PortalCapturable {
                 );
             }
         }
-        Ok(Box::new(PortalRecorder::new(session)?))
+        Ok(Box::new(PortalRecorder::new(session, self.output.clone())?))
     }
 }
 
@@ -280,9 +280,13 @@ fn fit(native: (usize, usize), max: (usize, usize)) -> Option<(usize, usize)> {
 
 struct Running {
     pipeline: gst::Pipeline,
+    src: gst::Element,
     sink: AppSink,
     params: EncodeParams,
     codec: Codec,
+    /// Source size the pipeline was built for.
+    native: (usize, usize),
+    last_frame: Instant,
 }
 
 impl Drop for Running {
@@ -297,15 +301,18 @@ pub struct PortalRecorder {
     /// Encoders that failed on this machine; skipped on the next rebuild.
     broken: Vec<&'static str>,
     session: PortalSession,
+    /// Hyprland output being captured, when known (the virtual display); used to spot mode changes.
+    output: Option<String>,
 }
 
 impl PortalRecorder {
-    fn new(session: PortalSession) -> Result<Self, Box<dyn Error>> {
+    fn new(session: PortalSession, output: Option<String>) -> Result<Self, Box<dyn Error>> {
         gst::init()?;
         Ok(Self {
             running: None,
             broken: vec![],
             session,
+            output,
         })
     }
 
@@ -359,7 +366,7 @@ impl PortalRecorder {
         // encoder falls behind, raw frames are dropped here, never encoded ones, so the P-frame
         // chain stays intact and latency never grows past one frame.
         let desc = format!(
-            "pipewiresrc fd={fd} path={node} always-copy=false do-timestamp=true ! {rate}\
+            "pipewiresrc name=src fd={fd} path={node} always-copy=false do-timestamp=true ! {rate}\
              queue leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! \
              {chain} ! {enc} {props} ! {parse} ! \
              appsink name=sink sync=false max-buffers=1 drop=false enable-last-sample=false",
@@ -388,11 +395,15 @@ impl PortalRecorder {
             .by_name("sink")
             .and_then(|e| e.downcast::<AppSink>().ok())
             .ok_or("appsink missing")?;
+        let src = pipeline.by_name("src").ok_or("pipewiresrc missing")?;
         let running = Running {
             pipeline,
+            src,
             sink,
             params: *params,
             codec,
+            native,
+            last_frame: Instant::now(),
         };
         running.pipeline.set_state(gst::State::Playing)?;
         Ok(running)
@@ -429,7 +440,7 @@ impl Recorder for PortalRecorder {
             self.running = None; // stop the old pipeline before the new one connects
             self.running = Some(self.build(params)?);
         }
-        let running = self.running.as_ref().unwrap();
+        let running = self.running.as_mut().unwrap();
 
         if let Some(msg) = running
             .pipeline
@@ -452,8 +463,38 @@ impl Recorder for PortalRecorder {
             .sink
             .try_pull_sample(gst::ClockTime::from_nseconds(timeout.as_nanos() as u64))
         else {
+            // The source changing size mid-stream (e.g. the virtual display's mode set from the
+            // tablet) wedges the GL/NVENC chain with no error. A quiet second is normal on a
+            // static screen, so only rebuild when PipeWire now delivers a different size.
+            if running.last_frame.elapsed() > Duration::from_secs(1) {
+                running.last_frame = Instant::now();
+                // The wedged pipeline never renegotiates, so ask Hyprland for the output's real
+                // size; the source pad's caps are the fallback for a picker-chosen monitor.
+                let size = match &self.output {
+                    Some(name) => hypr_monitors()
+                        .into_iter()
+                        .find(|m| &m.name == name)
+                        .map(|m| (m.px_w as i32, m.px_h as i32)),
+                    None => running
+                        .src
+                        .static_pad("src")
+                        .and_then(|p| p.current_caps())
+                        .and_then(|c| {
+                            let s = c.structure(0)?;
+                            Some((s.get::<i32>("width").ok()?, s.get::<i32>("height").ok()?))
+                        }),
+                };
+                if let Some((w, h)) = size {
+                    if (w.max(2) as usize, h.max(2) as usize) != running.native {
+                        info!("Source is now {w}x{h}; rebuilding the video pipeline");
+                        self.session.size = Some((w, h));
+                        self.running = None;
+                    }
+                }
+            }
             return Ok(None);
         };
+        running.last_frame = Instant::now();
         let buffer = sample.buffer().ok_or("sample without buffer")?;
         let s = sample
             .caps()
