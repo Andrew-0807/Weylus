@@ -16,7 +16,8 @@ use ashpd::desktop::{PersistMode, Session};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app::AppSink;
-use tracing::{info, warn};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use tracing::{debug, info, warn};
 
 use crate::capturable::{Capturable, Geometry, Recorder};
 use crate::video::mux::Codec;
@@ -287,6 +288,9 @@ struct Running {
     /// Source size the pipeline was built for.
     native: (usize, usize),
     last_frame: Instant,
+    /// Buffers out of pipewiresrc and into the encoder, logged at debug every 2 s.
+    probe: Arc<[AtomicU32; 2]>,
+    probe_since: Instant,
 }
 
 impl Drop for Running {
@@ -367,7 +371,7 @@ impl PortalRecorder {
         // chain stays intact and latency never grows past one frame.
         let desc = format!(
             "pipewiresrc name=src fd={fd} path={node} always-copy=false do-timestamp=true ! {rate}\
-             queue leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! \
+             queue name=q leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! \
              {chain} ! {enc} {props} ! {parse} ! \
              appsink name=sink sync=false max-buffers=1 drop=false enable-last-sample=false",
             fd = self.session.fd.as_raw_fd(),
@@ -396,7 +400,17 @@ impl PortalRecorder {
             .and_then(|e| e.downcast::<AppSink>().ok())
             .ok_or("appsink missing")?;
         let src = pipeline.by_name("src").ok_or("pipewiresrc missing")?;
+        let probe: Arc<[AtomicU32; 2]> = Default::default();
+        for (i, el) in [src.clone(), pipeline.by_name("q").unwrap()].into_iter().enumerate() {
+            let p = probe.clone();
+            el.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                p[i].fetch_add(1, Relaxed);
+                gst::PadProbeReturn::Ok
+            });
+        }
         let running = Running {
+            probe,
+            probe_since: Instant::now(),
             pipeline,
             src,
             sink,
@@ -495,6 +509,16 @@ impl Recorder for PortalRecorder {
             return Ok(None);
         };
         running.last_frame = Instant::now();
+        if running.probe_since.elapsed() >= Duration::from_secs(2) {
+            let t = running.probe_since.elapsed().as_secs_f64();
+            let [a, b] = &*running.probe;
+            debug!(
+                "pipewire: {:.1} fps, into encoder: {:.1} fps",
+                a.swap(0, Relaxed) as f64 / t,
+                b.swap(0, Relaxed) as f64 / t
+            );
+            running.probe_since = Instant::now();
+        }
         let buffer = sample.buffer().ok_or("sample without buffer")?;
         let s = sample
             .caps()
