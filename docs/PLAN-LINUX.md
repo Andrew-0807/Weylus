@@ -75,6 +75,11 @@ measured encoder latency is above ~2 ms per frame at 1440p90, because that also 
 - xdph 1.5 waits at least 6 ms between frame copies (`std::clamp(..., 6.0, 1000.0)` in Screencopy.cpp, still in
   master Dec 2026). At 144 Hz (6.94 ms) any copy over ~0.94 ms misses the next frame: 3000x2120@144 delivers
   exactly 72 fps while Hyprland renders 144. Fix is lowering that floor to 0 in xdph.
+- GPU floor at 3000x2120@144 HEVC (RTX 3060, `nvidia-smi pmon`, synthetic `gltestsrc` with no capture): NVENC
+  59-60% at preset p1, which is the hardware cost of encoding 916 Mpix/s. sm is 11-14% for `glcolorconvert` and
+  19% with NVENC. Feeding NVENC RGBA directly is no cheaper (sm 20%, its own conversion) and in Weylus dropped
+  to ~94 fps, so NV12 via GL stays. Usage scales with frames that change: a static desktop with an animated
+  wallpaper and bar is ~15 fps, sm ~5%, NVENC ~9%.
 - Verified on the dev box: PipeWire negotiates DMA-BUF (`AR24`, NVIDIA modifier) and `glupload` imports it
   directly, so capture → NVENC is zero-copy. NVENC H.264 and H.265 at 2560×1440 both stream and mux.
 - `glcolorscale` only scales RGBA, so the downscale chain is RGBA → scale → NV12 and is inserted only when needed.
