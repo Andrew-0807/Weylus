@@ -41,9 +41,6 @@ pub struct UInputDevice {
     last_pen_event: Instant,
     capturable: Box<dyn Capturable>,
     geometry: Rect,
-    name_mouse_device: String,
-    name_stylus_device: String,
-    name_touch_device: String,
 }
 
 impl UInputDevice {
@@ -79,20 +76,17 @@ impl UInputDevice {
             last_pen_event: Instant::now(),
             capturable,
             geometry: Rect::default(),
-            name_mouse_device: name_mouse,
-            name_touch_device: name_touch,
-            name_stylus_device: name_stylus,
         })
     }
 
     fn transform_x(&self, x: f64) -> i32 {
         let x = (x * self.geometry.w + self.geometry.x) * ABS_MAX;
-        x as i32
+        x.round() as i32
     }
 
     fn transform_y(&self, y: f64) -> i32 {
         let y = (y * self.geometry.h + self.geometry.y) * ABS_MAX;
-        y as i32
+        y.round() as i32
     }
 
     fn transform_pressure(&self, p: f64) -> i32 {
@@ -944,7 +938,7 @@ mod tests {
     }
 
     /// Moves (never clicks) the real cursor on a live Hyprland session and reads it back:
-    /// `cargo test --lib uinput -- --ignored --nocapture`
+    /// `cargo test --lib live_pointer -- --ignored --nocapture --test-threads=1` (serial: both move the one cursor)
     #[test]
     #[ignore]
     fn live_pointer_lands_where_sent() {
@@ -969,6 +963,30 @@ mod tests {
             if kind == "pen hover" {
                 dev.send_pointer_event(&ev(PointerType::Pen, PointerEventType::LEAVE, 0.5, 0.5));
             }
+        }
+    }
+
+    /// Needs Hyprland with the WEYLUS-1 headless output (`virtual_display::enable`).
+    #[test]
+    #[ignore]
+    fn live_pointer_maps_onto_virtual_output() {
+        use crate::virtual_display::{hypr_monitors, HYPR_VIRTUAL_OUTPUT};
+        let out = hypr_monitors()
+            .into_iter()
+            .find(|m| m.name == HYPR_VIRTUAL_OUTPUT)
+            .expect("WEYLUS-1 attached");
+        let cap: Box<dyn Capturable> = Box::new(
+            crate::capturable::portal::PortalCapturable::for_output(HYPR_VIRTUAL_OUTPUT),
+        );
+        let mut dev = UInputDevice::new(cap, &None).expect("open /dev/uinput");
+        std::thread::sleep(Duration::from_millis(1500));
+        for (x, y) in [(0.5, 0.5), (0.1, 0.9)] {
+            dev.send_pointer_event(&ev(PointerType::Mouse, PointerEventType::MOVE, x, y));
+            std::thread::sleep(Duration::from_millis(150));
+            let (cx, cy) = cursor();
+            let (ex, ey) = (out.x + x * out.w, out.y + y * out.h);
+            println!("sent ({x}, {y}) -> cursor ({cx}, {cy}), expected ({ex}, {ey})");
+            assert!((cx - ex).abs() <= 1.0 && (cy - ey).abs() <= 1.0);
         }
     }
 }

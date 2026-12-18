@@ -2,12 +2,14 @@
 //! one GStreamer pipeline that also scales and encodes, so frames never leave the GPU and Rust
 //! only ever touches compressed access units (a few KB each). See docs/PLAN-LINUX.md.
 //!
-//! The portal asks once (picker), then the restore token in `<config>/weylus/portal_token`
-//! reconnects silently (`allow_token_by_default = true` in xdph.conf makes that the default).
+//! The portal asks once per target (picker), then a restore token in `<config>/weylus/` reconnects
+//! silently (`allow_token_by_default = true` in xdph.conf makes that the default). The virtual
+//! display (`WEYLUS-1`) has its own token: pick it once in the picker.
 
 use std::error::Error;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
 use ashpd::desktop::{PersistMode, Session};
@@ -19,17 +21,68 @@ use tracing::{info, warn};
 use crate::capturable::{Capturable, Geometry, Recorder};
 use crate::video::mux::Codec;
 use crate::video::{gop_frames, peak_bitrate_cap, EncodeParams, EncodedFrame, PixelProvider};
+use crate::virtual_display::{hypr_monitors, relative_to_layout};
+
+type Rect = (f64, f64, f64, f64);
 
 #[derive(Clone)]
 pub struct PortalCapturable {
     name: String,
+    /// Output this source is bound to (the virtual display); `None` = whatever the user picks.
+    output: Option<String>,
+    /// Pixel size of the stream the portal handed out. Shared by every clone (the input device
+    /// holds one), so input mapping can tell which monitor was picked.
+    picked: Arc<Mutex<Option<(i32, i32)>>>,
+    /// `geometry()` runs on every pointer event; refreshing the layout at most once a second
+    /// keeps hyprctl off that hot path.
+    geometry_cache: Arc<Mutex<Option<(Instant, Rect)>>>,
 }
 
 impl PortalCapturable {
+    /// Any monitor, chosen in the portal picker.
     pub fn new() -> Self {
+        Self::with("Wayland screen (portal)".into(), None)
+    }
+
+    /// A specific output, e.g. the Hyprland headless virtual display.
+    pub fn for_output(output: &str) -> Self {
+        Self::with(format!("{output} [Virtual Display]"), Some(output.into()))
+    }
+
+    fn with(name: String, output: Option<String>) -> Self {
         Self {
-            name: "Wayland screen (portal)".into(),
+            name,
+            output,
+            picked: Default::default(),
+            geometry_cache: Default::default(),
         }
+    }
+
+    fn token_file(&self) -> String {
+        match &self.output {
+            Some(o) => format!("portal_token_{o}"),
+            None => "portal_token".into(),
+        }
+    }
+
+    fn layout_rect(&self) -> Rect {
+        let mons = hypr_monitors();
+        let picked = *self.picked.lock().unwrap();
+        let target = match &self.output {
+            Some(name) => mons.iter().find(|m| &m.name == name),
+            // Picker source: identify the monitor by the stream's pixel size when that is
+            // unambiguous. Two same-size monitors fall back to the whole layout.
+            None => picked.and_then(|(w, h)| {
+                let mut same = mons
+                    .iter()
+                    .filter(|m| (m.px_w as i32, m.px_h as i32) == (w, h));
+                match (same.next(), same.next()) {
+                    (Some(m), None) => Some(m),
+                    _ => None,
+                }
+            }),
+        };
+        target.map_or((0.0, 0.0, 1.0, 1.0), |m| relative_to_layout(m, &mons))
     }
 }
 
@@ -39,7 +92,16 @@ impl Capturable for PortalCapturable {
     }
 
     fn geometry(&self) -> Result<Geometry, Box<dyn Error>> {
-        Ok(Geometry::Relative(0.0, 0.0, 1.0, 1.0))
+        let mut cache = self.geometry_cache.lock().unwrap();
+        let rect = match *cache {
+            Some((at, r)) if at.elapsed() < Duration::from_secs(1) => r,
+            _ => {
+                let r = self.layout_rect();
+                *cache = Some((Instant::now(), r));
+                r
+            }
+        };
+        Ok(Geometry::Relative(rect.0, rect.1, rect.2, rect.3))
     }
 
     fn before_input(&mut self) -> Result<(), Box<dyn Error>> {
@@ -47,7 +109,20 @@ impl Capturable for PortalCapturable {
     }
 
     fn recorder(&self, capture_cursor: bool) -> Result<Box<dyn Recorder>, Box<dyn Error>> {
-        Ok(Box::new(PortalRecorder::new(capture_cursor)?))
+        let session = open_session(capture_cursor, &self.token_file())?;
+        *self.picked.lock().unwrap() = session.size;
+        *self.geometry_cache.lock().unwrap() = None;
+        if let (Some(out), Some(size)) = (&self.output, session.size) {
+            let real = hypr_monitors().into_iter().find(|m| &m.name == out);
+            if real.map_or(false, |m| (m.px_w as i32, m.px_h as i32) != size) {
+                warn!(
+                    "Portal stream is {size:?} but {out} is not: in the picker choose {out}. \
+                     Delete ~/.config/weylus/{} to be asked again.",
+                    self.token_file()
+                );
+            }
+        }
+        Ok(Box::new(PortalRecorder::new(session)?))
     }
 }
 
@@ -62,17 +137,17 @@ struct PortalSession {
     _rt: tokio::runtime::Runtime,
 }
 
-fn token_path() -> Option<std::path::PathBuf> {
-    dirs::config_dir().map(|d| d.join("weylus").join("portal_token"))
+fn token_path(file: &str) -> Option<std::path::PathBuf> {
+    dirs::config_dir().map(|d| d.join("weylus").join(file))
 }
 
-fn open_session(capture_cursor: bool) -> Result<PortalSession, Box<dyn Error>> {
+fn open_session(capture_cursor: bool, token_file: &str) -> Result<PortalSession, Box<dyn Error>> {
     // One worker keeps zbus serviced for the session's lifetime; the video thread is not async.
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
         .build()?;
-    let token = token_path().and_then(|p| std::fs::read_to_string(p).ok());
+    let token = token_path(token_file).and_then(|p| std::fs::read_to_string(p).ok());
     let (proxy, session, fd, node, size, new_token) = rt.block_on(async {
         let proxy = Screencast::new().await?;
         let session = proxy.create_session(Default::default()).await?;
@@ -107,7 +182,7 @@ fn open_session(capture_cursor: bool) -> Result<PortalSession, Box<dyn Error>> {
             .await?;
         Ok::<_, Box<dyn Error>>((proxy, session, fd, node, size, new_token))
     })?;
-    if let (Some(t), Some(p)) = (new_token, token_path()) {
+    if let (Some(t), Some(p)) = (new_token, token_path(token_file)) {
         let _ = std::fs::create_dir_all(p.parent().unwrap());
         if let Err(e) = std::fs::write(&p, t) {
             warn!("Could not save portal restore token: {e}");
@@ -209,12 +284,12 @@ pub struct PortalRecorder {
 }
 
 impl PortalRecorder {
-    fn new(capture_cursor: bool) -> Result<Self, Box<dyn Error>> {
+    fn new(session: PortalSession) -> Result<Self, Box<dyn Error>> {
         gst::init()?;
         Ok(Self {
             running: None,
             broken: vec![],
-            session: open_session(capture_cursor)?,
+            session,
         })
     }
 
@@ -404,7 +479,8 @@ mod tests {
         use crate::video::{EncodeParams, VideoEncoder};
         use std::time::{Duration, Instant};
 
-        let mut rec = super::PortalRecorder::new(true).expect("portal session");
+        let session = super::open_session(true, "portal_token").expect("portal session");
+        let mut rec = super::PortalRecorder::new(session).unwrap();
         for hevc in [false, true] {
             let params = EncodeParams {
                 hevc,

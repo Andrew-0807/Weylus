@@ -10,9 +10,8 @@
 //!   Indirect Display Driver over its Named Pipe (`SETDISPLAYCOUNT`; custom modes, e.g.
 //!   2560×1440@90 — no fixed-EDID pixelation ceiling). Detection enumerates outputs via
 //!   `capturable::win_ctx`. (BUILD-SPEC D4.)
-//! - **Linux:** detection parses `xrandr --listmonitors`; enable/disable shell out to
-//!   `swaymsg`/`wlr-randr` (Wayland) or `xrandr`/`cvt` (X11). Best-effort and untested against
-//!   a live server.
+//! - **Linux (Hyprland only):** `hyprctl output create headless WEYLUS-1` plus
+//!   `hyprctl eval hl.monitor(...)` for the mode; detection reads `hyprctl monitors -j`.
 //! - **Other OSes:** unsupported.
 
 #[cfg(target_os = "windows")]
@@ -142,7 +141,11 @@ pub fn is_enabled() -> bool {
     {
         idd_ipc::is_enabled()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        hypr_virtual_attached()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         detect_impl().displays.len() > 1
     }
@@ -155,6 +158,25 @@ pub fn is_enabled() -> bool {
 pub fn set_mode(width: u32, height: u32, refresh_rate: u32) -> VirtualDisplayResult {
     let (width, height) = snap_mode(width, height);
     idd_ipc::set_active_mode(width, height, refresh_rate)
+}
+
+/// Hyprland: same contract as Windows: a no-op without a virtual output or when unchanged.
+#[cfg(target_os = "linux")]
+pub fn set_mode(width: u32, height: u32, refresh_rate: u32) -> VirtualDisplayResult {
+    let (width, height) = snap_mode(width, height);
+    let Some(cur) = hypr_monitors()
+        .into_iter()
+        .find(|m| m.name == HYPR_VIRTUAL_OUTPUT)
+    else {
+        return VirtualDisplayResult::Success("No virtual display attached.".into());
+    };
+    if (cur.px_w, cur.px_h) == (width, height) {
+        return VirtualDisplayResult::Success("Mode unchanged.".into());
+    }
+    match hypr_set_mode(width, height, refresh_rate) {
+        Ok(()) => VirtualDisplayResult::Success(format!("{width}x{height}@{refresh_rate}")),
+        Err(e) => VirtualDisplayResult::Error(e),
+    }
 }
 
 /// Round a client-requested mode to something the driver can advertise cleanly: both dimensions
@@ -260,12 +282,31 @@ pub fn wait_for_virtual_capturable_hint(timeout: std::time::Duration) -> Option<
     None
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+pub fn virtual_capturable_hint() -> Option<String> {
+    hypr_virtual_attached().then(|| HYPR_VIRTUAL_OUTPUT.to_string())
+}
+
+#[cfg(target_os = "linux")]
+pub fn wait_for_virtual_capturable_hint(timeout: std::time::Duration) -> Option<String> {
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(hint) = virtual_capturable_hint() {
+            return Some(hint);
+        }
+        if start.elapsed() >= timeout {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 pub fn virtual_capturable_hint() -> Option<String> {
     None
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 pub fn wait_for_virtual_capturable_hint(_timeout: std::time::Duration) -> Option<String> {
     None
 }
@@ -306,225 +347,152 @@ fn disable_impl() -> VirtualDisplayResult {
     idd_ipc::disable()
 }
 
+/// Name of the headless output Weylus creates on Hyprland. Stable, so the portal restore token
+/// for it keeps working across sessions.
+#[cfg(target_os = "linux")]
+pub const HYPR_VIRTUAL_OUTPUT: &str = "WEYLUS-1";
+
+/// One Hyprland output, in layout (logical) coordinates.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct HyprMonitor {
+    pub name: String,
+    pub x: f64,
+    pub y: f64,
+    /// Logical size (pixels / scale, rotated if the transform is 90/270°).
+    pub w: f64,
+    pub h: f64,
+    pub px_w: u32,
+    pub px_h: u32,
+}
+
+#[cfg(target_os = "linux")]
+fn hyprctl(args: &[&str]) -> Result<String, String> {
+    let out = Command::new("hyprctl")
+        .args(args)
+        .output()
+        .map_err(|e| format!("hyprctl: {e} (is Hyprland running?)"))?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.status.success() || text == "unknown request" || text.starts_with("error") {
+        return Err(format!("hyprctl {}: {text}", args.join(" ")));
+    }
+    Ok(text)
+}
+
+#[cfg(target_os = "linux")]
+pub fn hypr_monitors() -> Vec<HyprMonitor> {
+    let Ok(json) = hyprctl(&["monitors", "-j"]) else {
+        return vec![];
+    };
+    parse_hypr_monitors(&json)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_hypr_monitors(json: &str) -> Vec<HyprMonitor> {
+    let Ok(serde_json::Value::Array(list)) = serde_json::from_str(json) else {
+        return vec![];
+    };
+    list.iter()
+        .filter_map(|m| {
+            let f = |k: &str| m.get(k).and_then(|v| v.as_f64());
+            let (px_w, px_h, scale) = (f("width")?, f("height")?, f("scale").unwrap_or(1.0));
+            let rotated = m.get("transform").and_then(|v| v.as_i64()).unwrap_or(0) % 2 == 1;
+            let (lw, lh) = (px_w / scale, px_h / scale);
+            let (w, h) = if rotated { (lh, lw) } else { (lw, lh) };
+            Some(HyprMonitor {
+                name: m.get("name")?.as_str()?.to_string(),
+                x: f("x")?,
+                y: f("y")?,
+                w,
+                h,
+                px_w: px_w as u32,
+                px_h: px_h as u32,
+            })
+        })
+        .collect()
+}
+
+/// `mon`'s rectangle relative to the bounding box of all outputs. Hyprland maps absolute
+/// pointer/tablet devices onto that box, so this is what the uinput devices must scale into.
+#[cfg(target_os = "linux")]
+pub fn relative_to_layout(mon: &HyprMonitor, all: &[HyprMonitor]) -> (f64, f64, f64, f64) {
+    let x0 = all.iter().map(|m| m.x).fold(f64::INFINITY, f64::min);
+    let y0 = all.iter().map(|m| m.y).fold(f64::INFINITY, f64::min);
+    let x1 = all
+        .iter()
+        .map(|m| m.x + m.w)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let y1 = all
+        .iter()
+        .map(|m| m.y + m.h)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let (bw, bh) = (x1 - x0, y1 - y0);
+    if !(bw > 0.0 && bh > 0.0) {
+        return (0.0, 0.0, 1.0, 1.0);
+    }
+    ((mon.x - x0) / bw, (mon.y - y0) / bh, mon.w / bw, mon.h / bh)
+}
+
 #[cfg(target_os = "linux")]
 fn detect_impl() -> DisplaySnapshot {
-    match Command::new("xrandr").arg("--listmonitors").output() {
-        Ok(out) if out.status.success() => {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let displays = text.lines().filter_map(parse_xrandr_monitor_line).collect();
-            DisplaySnapshot {
-                displays,
-                unsupported: false,
-            }
-        }
-        _ => DisplaySnapshot {
-            displays: vec![],
-            unsupported: true,
-        },
+    DisplaySnapshot {
+        displays: hypr_monitors()
+            .into_iter()
+            .map(|m| DisplayInfo {
+                name: m.name,
+                width: m.px_w,
+                height: m.px_h,
+            })
+            .collect(),
+        unsupported: false,
     }
 }
 
 #[cfg(target_os = "linux")]
-fn parse_xrandr_monitor_line(line: &str) -> Option<DisplayInfo> {
-    let line = line.trim();
-    let (idx, rest) = line.split_once(':')?;
-    if idx.trim().parse::<u32>().is_err() {
-        return None;
-    }
-    let mut parts = rest.split_whitespace();
-    let flags_name = parts.next()?;
-    let geom = parts.next()?;
-    let name = flags_name.trim_start_matches(['+', '*']).to_string();
-    let width = geom
-        .split(['x', '/', '+'])
-        .next()
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(0);
-    let height = geom
-        .split_once('x')
-        .and_then(|(_, after)| after.split(['/', '+']).next())
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(0);
-    Some(DisplayInfo {
-        name,
-        width,
-        height,
-    })
+fn hypr_virtual_attached() -> bool {
+    hypr_monitors()
+        .iter()
+        .any(|m| m.name == HYPR_VIRTUAL_OUTPUT)
+}
+
+#[cfg(target_os = "linux")]
+fn hypr_set_mode(width: u32, height: u32, refresh_rate: u32) -> Result<(), String> {
+    // Hyprland 0.57+ is configured in Lua; `hyprctl keyword monitor` no longer exists.
+    hyprctl(&[
+        "eval",
+        &format!(
+            "hl.monitor({{ output = \"{HYPR_VIRTUAL_OUTPUT}\", mode = \"{width}x{height}@{refresh_rate}\", position = \"auto-right\", scale = 1 }})"
+        ),
+    ])
+    .map(|_| ())
 }
 
 #[cfg(target_os = "linux")]
 fn enable_impl(config: &VirtualDisplayConfig) -> VirtualDisplayResult {
-    // 1. Try Sway / Wayland headless output creation if swaymsg is available
-    if let Ok(out) = Command::new("swaymsg").arg("create_output").output() {
-        if out.status.success() {
-            let _ = Command::new("swaymsg")
-                .args([
-                    "output",
-                    "HEADLESS-1",
-                    "mode",
-                    &format!("{}x{}", config.width, config.height),
-                ])
-                .output();
-            return VirtualDisplayResult::Success(format!(
-                "Created Wayland virtual output HEADLESS-1 ({}x{}) via swaymsg",
-                config.width, config.height
-            ));
+    let (w, h) = snap_mode(config.width, config.height);
+    if !hypr_virtual_attached() {
+        if let Err(e) = hyprctl(&["output", "create", "headless", HYPR_VIRTUAL_OUTPUT]) {
+            return VirtualDisplayResult::Error(e);
         }
     }
-
-    // 2. Try wlr-randr if available
-    if let Ok(out) = Command::new("wlr-randr")
-        .args([
-            "--output",
-            "HEADLESS-1",
-            "--on",
-            "--mode",
-            &format!(
-                "{}x{}@{}Hz",
-                config.width, config.height, config.refresh_rate
-            ),
-        ])
-        .output()
-    {
-        if out.status.success() {
-            return VirtualDisplayResult::Success(format!(
-                "Enabled Wayland virtual output HEADLESS-1 ({}x{}@{}) via wlr-randr",
-                config.width, config.height, config.refresh_rate
-            ));
-        }
-    }
-
-    // 3. Fallback to X11 xrandr + cvt
-    let mode_name = format!(
-        "Weylus_{}x{}_{}",
-        config.width, config.height, config.refresh_rate
-    );
-    let cvt_out = match Command::new("cvt")
-        .args([
-            config.width.to_string(),
-            config.height.to_string(),
-            config.refresh_rate.to_string(),
-        ])
-        .output()
-    {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
-        _ => {
-            return VirtualDisplayResult::Error(
-                "Failed to execute `cvt` to generate Modeline.".to_string(),
-            )
-        }
-    };
-
-    let modeline_args = match parse_cvt_modeline(&cvt_out, &mode_name) {
-        Some(args) => args,
-        None => {
-            return VirtualDisplayResult::Error(
-                "Failed to parse Modeline from `cvt` output.".to_string(),
-            )
-        }
-    };
-
-    let _ = Command::new("xrandr")
-        .arg("--newmode")
-        .args(&modeline_args)
-        .output();
-
-    let virtual_head = find_unused_xrandr_virtual_head().unwrap_or_else(|| "VIRTUAL1".to_string());
-    let _ = Command::new("xrandr")
-        .args(["--addmode", &virtual_head, &mode_name])
-        .output();
-
-    let primary_display = detect_impl().displays.first().map(|d| d.name.clone());
-    let mut xrandr_args = vec!["--output", &virtual_head, "--mode", &mode_name];
-    if let Some(ref primary) = primary_display {
-        xrandr_args.extend(["--right-of", primary]);
-    }
-
-    match Command::new("xrandr")
-        .args(&xrandr_args)
-        .output()
-    {
-        Ok(out) if out.status.success() => {
-            VirtualDisplayResult::Success(format!("Enabled X11 virtual output {virtual_head} with mode {mode_name}"))
-        }
-        _ => match Command::new("xrandr").args(["--output", &virtual_head, "--mode", &mode_name]).output() {
-            Ok(out) if out.status.success() => {
-                VirtualDisplayResult::Success(format!("Enabled X11 virtual output {virtual_head} with mode {mode_name}"))
-            }
-            _ => VirtualDisplayResult::Error(format!(
-                "Failed to enable X11 output {virtual_head}. Ensure VirtualHeads option is set in Xorg config."
-            )),
-        },
+    match hypr_set_mode(w, h, config.refresh_rate) {
+        Ok(()) => VirtualDisplayResult::Success(format!(
+            "Virtual display {HYPR_VIRTUAL_OUTPUT} at {w}x{h}@{}",
+            config.refresh_rate
+        )),
+        Err(e) => VirtualDisplayResult::Error(e),
     }
 }
 
 #[cfg(target_os = "linux")]
 fn disable_impl() -> VirtualDisplayResult {
-    if let Ok(out) = Command::new("swaymsg")
-        .args(["output", "HEADLESS-1", "unplug"])
-        .output()
-    {
-        if out.status.success() {
-            return VirtualDisplayResult::Success(
-                "Unplugged Wayland virtual output HEADLESS-1 via swaymsg".to_string(),
-            );
-        }
+    if !hypr_virtual_attached() {
+        return VirtualDisplayResult::Success("No virtual display attached.".into());
     }
-
-    if let Ok(out) = Command::new("wlr-randr")
-        .args(["--output", "HEADLESS-1", "--off"])
-        .output()
-    {
-        if out.status.success() {
-            return VirtualDisplayResult::Success(
-                "Turned off Wayland virtual output HEADLESS-1 via wlr-randr".to_string(),
-            );
-        }
+    match hyprctl(&["output", "remove", HYPR_VIRTUAL_OUTPUT]) {
+        Ok(_) => VirtualDisplayResult::Success(format!("Removed {HYPR_VIRTUAL_OUTPUT}")),
+        Err(e) => VirtualDisplayResult::Error(e),
     }
-
-    let virtual_head = "VIRTUAL1";
-    match Command::new("xrandr")
-        .args(["--output", virtual_head, "--off"])
-        .output()
-    {
-        Ok(out) if out.status.success() => {
-            VirtualDisplayResult::Success(format!("Disabled X11 virtual output {virtual_head}"))
-        }
-        _ => VirtualDisplayResult::Error(
-            "Failed to turn off X11 virtual output via xrandr.".to_string(),
-        ),
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn parse_cvt_modeline(cvt_output: &str, custom_name: &str) -> Option<Vec<String>> {
-    for line in cvt_output.lines() {
-        if let Some(idx) = line.find("Modeline") {
-            let modeline_str = &line[idx + "Modeline".len()..].trim();
-            let parts: Vec<&str> = modeline_str.split_whitespace().collect();
-            if parts.len() >= 10 {
-                let mut result = vec![custom_name.to_string()];
-                for token in &parts[1..] {
-                    result.push(token.to_string());
-                }
-                return Some(result);
-            }
-        }
-    }
-    None
-}
-
-#[cfg(target_os = "linux")]
-fn find_unused_xrandr_virtual_head() -> Option<String> {
-    let out = Command::new("xrandr").output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        if line.contains("VIRTUAL") && line.contains("disconnected") {
-            let name = line.split_whitespace().next()?;
-            return Some(name.to_string());
-        }
-    }
-    None
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
@@ -600,26 +568,26 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn parses_xrandr_monitor_line() {
-        let d = parse_xrandr_monitor_line(" 0: +*HDMI-1 1920/509x1080/286+0+0  HDMI-1").unwrap();
-        assert_eq!(d.name, "HDMI-1");
-        assert_eq!(d.width, 1920);
-        assert_eq!(d.height, 1080);
-
-        let d2 = parse_xrandr_monitor_line(" 1: +DP-1 2560x1440+1920+0  DP-1").unwrap();
-        assert_eq!(d2.name, "DP-1");
-        assert_eq!(d2.width, 2560);
-        assert_eq!(d2.height, 1440);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn parses_cvt_modeline_correctly() {
-        let cvt_sample = r#"# 1920x1080 59.96 Hz (CVT 2.07M9) hsync: 67.16 kHz; pclk: 173.00 MHz
-Modeline "1920x1080_60.00"  173.00  1920 2048 2248 2576  1080 1083 1088 1120 -hsync +vsync"#;
-        let args = parse_cvt_modeline(cvt_sample, "Weylus_1920x1080_60").unwrap();
-        assert_eq!(args[0], "Weylus_1920x1080_60");
-        assert_eq!(args[1], "173.00");
-        assert_eq!(args[2], "1920");
+    fn hyprland_layout_geometry() {
+        // Real `hyprctl monitors -j` shape (trimmed): DP-1 plus the headless output to its right,
+        // and a 2x-scaled rotated panel below to check logical sizing.
+        let json = r#"[
+            {"name":"DP-1","x":0,"y":0,"width":2560,"height":1440,"scale":1.0,"transform":0},
+            {"name":"WEYLUS-1","x":2560,"y":0,"width":1280,"height":720,"scale":1.0,"transform":0},
+            {"name":"eDP-1","x":0,"y":1440,"width":2880,"height":1800,"scale":2.0,"transform":1}
+        ]"#;
+        let m = parse_hypr_monitors(json);
+        assert_eq!(m.len(), 3);
+        assert_eq!((m[2].w, m[2].h), (900.0, 1440.0));
+        // Layout box: 3840 x 2880.
+        assert_eq!(
+            relative_to_layout(&m[0], &m),
+            (0.0, 0.0, 2560.0 / 3840.0, 0.5)
+        );
+        assert_eq!(
+            relative_to_layout(&m[1], &m),
+            (2560.0 / 3840.0, 0.0, 1280.0 / 3840.0, 0.25)
+        );
+        assert_eq!(relative_to_layout(&m[0], &m[..1]), (0.0, 0.0, 1.0, 1.0));
     }
 }

@@ -146,7 +146,14 @@ pub fn get_capturables() -> Vec<Box<dyn Capturable>> {
     }
 
     #[cfg(target_os = "linux")]
-    capturables.push(Box::new(portal::PortalCapturable::new()));
+    {
+        capturables.push(Box::new(portal::PortalCapturable::new()));
+        if crate::virtual_display::is_enabled() {
+            capturables.push(Box::new(portal::PortalCapturable::for_output(
+                crate::virtual_display::HYPR_VIRTUAL_OUTPUT,
+            )));
+        }
+    }
 
     capturables
 }

@@ -332,7 +332,7 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
             // Auto-resolution (P2): set the Windows virtual monitor to the client's exact native panel
             // mode. Self-gating — a no-op if no virtual display is attached or the mode is
             // unchanged — so capturing a real display just leaves the idle virtual monitor alone.
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
             if let (Some(w), Some(h)) = (config.native_width, config.native_height) {
                 if w > 0 && h > 0 {
                     // set_mode snaps the request to a clean advertisable mode (snap_mode).
