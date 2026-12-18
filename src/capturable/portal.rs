@@ -126,15 +126,36 @@ impl Capturable for PortalCapturable {
     }
 }
 
-/// Portal session state. Field order matters: the PipeWire fd and session go before the runtime
-/// that drives their D-Bus connection.
+/// ashpd caches one process-wide D-Bus connection whose tasks run on the runtime that first used
+/// it, so that runtime must outlive every session: a per-session runtime left the second client's
+/// portal calls hanging forever once the first one was dropped.
+fn portal_runtime() -> &'static tokio::runtime::Runtime {
+    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("weylus-portal")
+            .enable_all()
+            .build()
+            .expect("portal runtime")
+    })
+}
+
 struct PortalSession {
     fd: OwnedFd,
     node: u32,
     size: Option<(i32, i32)>,
-    _session: Session<Screencast>,
+    session: Session<Screencast>,
     _proxy: Screencast,
-    _rt: tokio::runtime::Runtime,
+}
+
+impl Drop for PortalSession {
+    fn drop(&mut self) {
+        // Tell the portal we are done, so xdph stops the screencopy right away.
+        if let Err(e) = portal_runtime().block_on(self.session.close()) {
+            warn!("Closing portal session failed: {e}");
+        }
+    }
 }
 
 fn token_path(file: &str) -> Option<std::path::PathBuf> {
@@ -142,11 +163,7 @@ fn token_path(file: &str) -> Option<std::path::PathBuf> {
 }
 
 fn open_session(capture_cursor: bool, token_file: &str) -> Result<PortalSession, Box<dyn Error>> {
-    // One worker keeps zbus serviced for the session's lifetime; the video thread is not async.
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()?;
+    let rt = portal_runtime();
     let token = token_path(token_file).and_then(|p| std::fs::read_to_string(p).ok());
     let (proxy, session, fd, node, size, new_token) = rt.block_on(async {
         let proxy = Screencast::new().await?;
@@ -193,9 +210,8 @@ fn open_session(capture_cursor: bool, token_file: &str) -> Result<PortalSession,
         fd,
         node,
         size,
-        _session: session,
+        session,
         _proxy: proxy,
-        _rt: rt,
     })
 }
 
@@ -569,6 +585,49 @@ mod tests {
             );
             let decoded: usize = out.trim().rsplit(',').next().unwrap().parse().unwrap();
             assert_eq!(decoded, frames, "every muxed frame must decode");
+        }
+    }
+}
+
+#[cfg(test)]
+mod teardown_tests {
+    /// A second client must get a fresh session after the first one is torn down.
+    /// `cargo test --lib portal_sessions_back_to_back -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn portal_sessions_back_to_back() {
+        use crate::capturable::Capturable;
+        use crate::video::EncodeParams;
+        use std::time::{Duration, Instant};
+        let params = EncodeParams {
+            hevc: false,
+            usb_link: true,
+            max_width: 4096,
+            max_height: 2160,
+            fps: 60,
+        };
+        let cap = super::PortalCapturable::new();
+        for round in 0..3 {
+            let t = Instant::now();
+            let mut rec = cap.recorder(true).expect("portal session");
+            let opened = t.elapsed();
+            let mut frames = 0;
+            while frames < 30 && t.elapsed() < Duration::from_secs(10) {
+                if rec
+                    .capture_encoded(Duration::from_millis(100), &params)
+                    .unwrap()
+                    .is_some()
+                {
+                    frames += 1;
+                }
+            }
+            let t_drop = Instant::now();
+            drop(rec);
+            println!(
+                "round {round}: open {opened:?}, {frames} frames, drop {:?}",
+                t_drop.elapsed()
+            );
+            assert!(frames > 0);
         }
     }
 }
