@@ -6,6 +6,8 @@ pub enum InputDeviceType {
     Dummy,
     #[cfg(target_os = "windows")]
     WindowsInput,
+    #[cfg(target_os = "linux")]
+    UInputDevice,
 }
 
 pub trait InputDevice {

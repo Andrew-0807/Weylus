@@ -305,6 +305,19 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
                     d.set_restore_cursor(restore);
                 }
             }
+            #[cfg(target_os = "linux")]
+            if self.input_device.is_none() {
+                match crate::input::uinput_device::UInputDevice::new(
+                    capturable.clone(),
+                    &self.client_name,
+                ) {
+                    Ok(d) => self.input_device = Some(Box::new(d)),
+                    Err(err) => {
+                        warn!("uinput unavailable ({err}); input disabled");
+                        (self.on_uinput_inaccessible)();
+                    }
+                }
+            }
             #[cfg(not(target_os = "windows"))]
             {
                 if self.input_device.is_none() {
