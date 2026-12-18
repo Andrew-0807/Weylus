@@ -70,7 +70,11 @@ measured encoder latency is above ~2 ms per frame at 1440p90, because that also 
 ## Decisions (2026-12-18)
 
 - **Hyprland only** for now (xdg-desktop-portal-hyprland). Wayland only, no X11.
-- xdph `screencopy { max_fps = 0 }` is required. A cap there silently caps Weylus.
+- xdph `screencopy { max_fps = <highest refresh> }`. A lower cap silently caps Weylus; `0` makes xdph 1.5
+  advertise the refresh in mHz (144000 fps) and negotiation fails.
+- xdph 1.5 waits at least 6 ms between frame copies (`std::clamp(..., 6.0, 1000.0)` in Screencopy.cpp, still in
+  master Dec 2026). At 144 Hz (6.94 ms) any copy over ~0.94 ms misses the next frame: 3000x2120@144 delivers
+  exactly 72 fps while Hyprland renders 144. Fix is lowering that floor to 0 in xdph.
 - Verified on the dev box: PipeWire negotiates DMA-BUF (`AR24`, NVIDIA modifier) and `glupload` imports it
   directly, so capture → NVENC is zero-copy. NVENC H.264 and H.265 at 2560×1440 both stream and mux.
 - `glcolorscale` only scales RGBA, so the downscale chain is RGBA → scale → NV12 and is inserted only when needed.

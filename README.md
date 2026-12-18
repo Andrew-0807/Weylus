@@ -112,12 +112,14 @@ Requirements:
 
   ```
   screencopy {
-      max_fps = 0
+      max_fps = 144
       allow_token_by_default = true
   }
   ```
 
-  `max_fps = 0` is required: any cap set there also caps Weylus. `allow_token_by_default = true`
+  Set `max_fps` to the highest refresh rate you stream at: any lower cap also caps Weylus. Do not
+  use `0`: xdph 1.5 then advertises the refresh rate in millihertz (144000 fps), PipeWire format
+  negotiation fails, and no video arrives. `allow_token_by_default = true`
   is optional and makes the portal keep the permission between sessions.
 - Write access to `/dev/uinput`, usually by adding your user to the `input` group (or a udev
   rule).
