@@ -200,7 +200,7 @@ fn open_session(capture_cursor: bool, token_file: &str) -> Result<PortalSession,
 }
 
 /// Encoder backends, best first. Each entry: (encoder element, upload/convert/scale chain with
-/// `{caps}` for the output-size caps, encoder properties).
+/// `{caps}` for the output-size caps and `{rate}` for the declared frame rate, encoder properties).
 const H264: &[(&str, &str, &str)] = &[
     // NVENC. GL imports the DMA-BUF and converts to NV12 on the GPU; NVENC reads GL memory via
     // CUDA interop. (cudaconvertscale needs NVRTC, which a plain driver install lacks.)
@@ -208,22 +208,22 @@ const H264: &[(&str, &str, &str)] = &[
     // when downscaling.
     (
         "nvh264enc",
-        "glupload ! glcolorconvert ! {glscale}video/x-raw(memory:GLMemory),format=NV12",
+        "glupload ! glcolorconvert ! {glscale}video/x-raw(memory:GLMemory),format=NV12{rate}",
         "preset=p1 tune=ultra-low-latency rc-mode=cbr bframes=0 rc-lookahead=0 zerolatency=true aud=false gop-size={gop} bitrate={kbps}",
     ),
     (
         "vah264lpenc",
-        "vapostproc ! video/x-raw(memory:VAMemory),format=NV12{caps}",
+        "vapostproc ! video/x-raw(memory:VAMemory),format=NV12{caps}{rate}",
         "rate-control=cbr b-frames=0 target-usage=7 key-int-max={gop} bitrate={kbps}",
     ),
     (
         "vah264enc",
-        "vapostproc ! video/x-raw(memory:VAMemory),format=NV12{caps}",
+        "vapostproc ! video/x-raw(memory:VAMemory),format=NV12{caps}{rate}",
         "rate-control=cbr b-frames=0 target-usage=7 key-int-max={gop} bitrate={kbps}",
     ),
     (
         "x264enc",
-        "videoconvertscale ! video/x-raw,format=I420{caps}",
+        "videoconvertscale ! video/x-raw,format=I420{caps}{rate}",
         "tune=zerolatency speed-preset=ultrafast bframes=0 key-int-max={gop} bitrate={kbps}",
     ),
 ];
@@ -231,22 +231,22 @@ const H264: &[(&str, &str, &str)] = &[
 const H265: &[(&str, &str, &str)] = &[
     (
         "nvh265enc",
-        "glupload ! glcolorconvert ! {glscale}video/x-raw(memory:GLMemory),format=NV12",
+        "glupload ! glcolorconvert ! {glscale}video/x-raw(memory:GLMemory),format=NV12{rate}",
         "preset=p1 tune=ultra-low-latency rc-mode=cbr bframes=0 rc-lookahead=0 zerolatency=true aud=false gop-size={gop} bitrate={kbps}",
     ),
     (
         "vah265lpenc",
-        "vapostproc ! video/x-raw(memory:VAMemory),format=NV12{caps}",
+        "vapostproc ! video/x-raw(memory:VAMemory),format=NV12{caps}{rate}",
         "rate-control=cbr b-frames=0 target-usage=7 key-int-max={gop} bitrate={kbps}",
     ),
     (
         "vah265enc",
-        "vapostproc ! video/x-raw(memory:VAMemory),format=NV12{caps}",
+        "vapostproc ! video/x-raw(memory:VAMemory),format=NV12{caps}{rate}",
         "rate-control=cbr b-frames=0 target-usage=7 key-int-max={gop} bitrate={kbps}",
     ),
     (
         "x265enc",
-        "videoconvertscale ! video/x-raw,format=I420{caps}",
+        "videoconvertscale ! video/x-raw,format=I420{caps}{rate}",
         "tune=zerolatency speed-preset=ultrafast key-int-max={gop} bitrate={kbps}",
     ),
 ];
@@ -342,13 +342,25 @@ impl PortalRecorder {
              appsink name=sink sync=false max-buffers=1 drop=false enable-last-sample=false",
             fd = self.session.fd.as_raw_fd(),
             node = self.session.node,
-            chain = chain.replace("{caps}", &caps).replace(
-                "{glscale}",
-                &out.map_or(String::new(), |_| format!(
-                    "video/x-raw(memory:GLMemory),format=RGBA ! glcolorscale ! \
+            // PipeWire reports a variable rate (0/1); without a declared rate the encoder's CBR
+            // budgets per frame for a default fps and overshoots the bitrate cap ~2x at 60fps.
+            chain = chain
+                .replace("{caps}", &caps)
+                .replace(
+                    "{rate}",
+                    &if params.fps > 0 {
+                        format!(",framerate={}/1", params.fps)
+                    } else {
+                        String::new()
+                    },
+                )
+                .replace(
+                    "{glscale}",
+                    &out.map_or(String::new(), |_| format!(
+                        "video/x-raw(memory:GLMemory),format=RGBA ! glcolorscale ! \
                      video/x-raw(memory:GLMemory),format=RGBA{caps} ! glcolorconvert ! "
-                )),
-            ),
+                    )),
+                ),
             props = props
                 .replace("{gop}", &gop_frames(params.usb_link).to_string())
                 .replace("{kbps}", &kbps.to_string()),
@@ -472,23 +484,33 @@ mod tests {
 
     /// Needs a live Hyprland session (portal picker on first run):
     /// `cargo test --lib portal -- --ignored --nocapture`
+    /// `WEYLUS_TEST_OUTPUT=WEYLUS-1` captures the virtual display instead (pick it once).
+    /// Each codec's stream is written to `$TMPDIR/weylus-live-<codec>.mp4` and decoded by ffprobe.
     #[test]
     #[ignore]
     fn live_capture_encodes_both_codecs() {
-        use crate::capturable::Recorder;
+        use crate::capturable::Capturable;
         use crate::video::{EncodeParams, VideoEncoder};
+        use std::io::Write;
         use std::time::{Duration, Instant};
 
-        let session = super::open_session(true, "portal_token").expect("portal session");
-        let mut rec = super::PortalRecorder::new(session).unwrap();
+        let cap = match std::env::var("WEYLUS_TEST_OUTPUT") {
+            Ok(o) => super::PortalCapturable::for_output(&o),
+            Err(_) => super::PortalCapturable::new(),
+        };
+        let mut rec = cap.recorder(true).expect("portal session");
         for hevc in [false, true] {
             let params = EncodeParams {
                 hevc,
                 usb_link: true,
                 max_width: 4096,
                 max_height: 2160,
-                fps: 0,
+                fps: 60,
             };
+            let path = std::env::temp_dir().join(format!("weylus-live-{hevc}.mp4"));
+            let file = std::rc::Rc::new(std::cell::RefCell::new(
+                std::fs::File::create(&path).unwrap(),
+            ));
             let bytes = std::rc::Rc::new(std::cell::Cell::new(0usize));
             let mut enc: Option<Box<VideoEncoder>> = None;
             let (mut frames, mut keys, mut max_gap) = (0, 0, Duration::ZERO);
@@ -507,8 +529,11 @@ mod tests {
                 last = Instant::now();
                 if enc.is_none() {
                     assert!(f.keyframe, "first frame must be an IDR");
-                    let b = bytes.clone();
-                    enc = Some(VideoEncoder::new(&f, move |d| b.set(b.get() + d.len())));
+                    let (b, file) = (bytes.clone(), file.clone());
+                    enc = Some(VideoEncoder::new(&f, move |d| {
+                        b.set(b.get() + d.len());
+                        file.borrow_mut().write_all(d).unwrap();
+                    }));
                 }
                 enc.as_mut().unwrap().push(&f);
                 frames += 1;
@@ -523,6 +548,27 @@ mod tests {
                 bytes.get() / 1024
             );
             assert!(frames > 0 && bytes.get() > 0);
+            drop(enc);
+            // An independent decoder must read every frame back.
+            let probe = std::process::Command::new("ffprobe")
+                .args(["-v", "error", "-count_frames", "-select_streams", "v:0"])
+                .args([
+                    "-show_entries",
+                    "stream=codec_name,width,height,nb_read_frames",
+                ])
+                .args(["-of", "csv=p=0"])
+                .arg(&path)
+                .output()
+                .expect("ffprobe");
+            let out = String::from_utf8_lossy(&probe.stdout);
+            let err = String::from_utf8_lossy(&probe.stderr);
+            println!("ffprobe {}: {} {}", path.display(), out.trim(), err.trim());
+            assert!(
+                probe.status.success() && err.trim().is_empty(),
+                "decode errors"
+            );
+            let decoded: usize = out.trim().rsplit(',').next().unwrap().parse().unwrap();
+            assert_eq!(decoded, frames, "every muxed frame must decode");
         }
     }
 }
