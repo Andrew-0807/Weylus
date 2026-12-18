@@ -129,9 +129,11 @@ fn open_session(capture_cursor: bool) -> Result<PortalSession, Box<dyn Error>> {
 const H264: &[(&str, &str, &str)] = &[
     // NVENC. GL imports the DMA-BUF and converts to NV12 on the GPU; NVENC reads GL memory via
     // CUDA interop. (cudaconvertscale needs NVRTC, which a plain driver install lacks.)
+    // glcolorscale only scales RGBA, so `{glscale}` is RGBA -> scale -> convert, inserted only
+    // when downscaling.
     (
         "nvh264enc",
-        "glupload ! glcolorconvert ! glcolorscale ! video/x-raw(memory:GLMemory),format=NV12{caps}",
+        "glupload ! glcolorconvert ! {glscale}video/x-raw(memory:GLMemory),format=NV12",
         "preset=p1 tune=ultra-low-latency rc-mode=cbr bframes=0 rc-lookahead=0 zerolatency=true aud=false gop-size={gop} bitrate={kbps}",
     ),
     (
@@ -154,7 +156,7 @@ const H264: &[(&str, &str, &str)] = &[
 const H265: &[(&str, &str, &str)] = &[
     (
         "nvh265enc",
-        "glupload ! glcolorconvert ! glcolorscale ! video/x-raw(memory:GLMemory),format=NV12{caps}",
+        "glupload ! glcolorconvert ! {glscale}video/x-raw(memory:GLMemory),format=NV12",
         "preset=p1 tune=ultra-low-latency rc-mode=cbr bframes=0 rc-lookahead=0 zerolatency=true aud=false gop-size={gop} bitrate={kbps}",
     ),
     (
@@ -265,7 +267,13 @@ impl PortalRecorder {
              appsink name=sink sync=false max-buffers=1 drop=false enable-last-sample=false",
             fd = self.session.fd.as_raw_fd(),
             node = self.session.node,
-            chain = chain.replace("{caps}", &caps),
+            chain = chain.replace("{caps}", &caps).replace(
+                "{glscale}",
+                &out.map_or(String::new(), |_| format!(
+                    "video/x-raw(memory:GLMemory),format=RGBA ! glcolorscale ! \
+                     video/x-raw(memory:GLMemory),format=RGBA{caps} ! glcolorconvert ! "
+                )),
+            ),
             props = props
                 .replace("{gop}", &gop_frames(params.usb_link).to_string())
                 .replace("{kbps}", &kbps.to_string()),

@@ -67,7 +67,10 @@ measured encoder latency is above ~2 ms per frame at 1440p90, because that also 
 4. Virtual second display on KDE/GNOME.
 5. Same hardware bar as REMAINING Task 3 (≥90 fps, p99 ≤13 ms, <1% drops), plus host RSS staying flat over 10 min.
 
-## Open questions
+## Decisions (2026-12-18)
 
-- Which compositor(s) must work first? (The virtual display path differs per compositor.)
-- Is dropping X11 OK?
+- **Hyprland only** for now (xdg-desktop-portal-hyprland). Wayland only, no X11.
+- xdph `screencopy { max_fps = 0 }` is required. A cap there silently caps Weylus.
+- Verified on the dev box: PipeWire negotiates DMA-BUF (`AR24`, NVIDIA modifier) and `glupload` imports it
+  directly, so capture → NVENC is zero-copy. NVENC H.264 and H.265 at 2560×1440 both stream and mux.
+- `glcolorscale` only scales RGBA, so the downscale chain is RGBA → scale → NV12 and is inserted only when needed.
