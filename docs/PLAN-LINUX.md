@@ -74,3 +74,19 @@ measured encoder latency is above ~2 ms per frame at 1440p90, because that also 
 - Verified on the dev box: PipeWire negotiates DMA-BUF (`AR24`, NVIDIA modifier) and `glupload` imports it
   directly, so capture → NVENC is zero-copy. NVENC H.264 and H.265 at 2560×1440 both stream and mux.
 - `glcolorscale` only scales RGBA, so the downscale chain is RGBA → scale → NV12 and is inserted only when needed.
+
+## Status (2026-12-18, branch `linux-support`)
+
+Verified on the dev box (Hyprland 0.57.2, RTX 3060, driver 620):
+- Capture → NVENC H.264/H.265 → fMP4 end to end through the real server and a scripted WS client;
+  ffprobe decodes every fragment. First frame 0.4–0.7 s after Config.
+- Zero-copy: PipeWire DMA-BUF (`AR24`, NVIDIA modifier) imported by `glupload`.
+- Bitrate holds the cap once the client fps is declared (H.264 ~15 Mbps, H.265 ~23 Mbps at 1440p, cap 26.5).
+- Back-to-back client sessions; server RSS flat at ~150 MB across 6 sessions (anon heap ~55–75 MB
+  mid-stream; the rest is NVIDIA driver mappings and shared libs).
+- uinput mouse/pen land within 1 px on DP-1 and on the WEYLUS-1 headless output.
+
+Not yet verified:
+- Capturing WEYLUS-1 (needs one pick of WEYLUS-1 in the share picker), and 90 fps frame-interval stats on it.
+- Touch (multitouch DOWN would click the live desktop) and keyboard.
+- A real browser/tablet session, and Windows `cargo check` (needs a Windows box).
