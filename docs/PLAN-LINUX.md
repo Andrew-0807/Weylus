@@ -56,7 +56,7 @@ measured encoder latency is above ~2 ms per frame at 1440p90, because that also 
 3. `src/input/uinput.rs`: `InputDevice` impl on `evdev::uinput::VirtualDevice`.
 4. `src/virtual_display/`: Linux backend = "open a portal session with `SourceType::Virtual`".
 5. `Cargo.toml` `[target.'cfg(target_os = "linux")'.dependencies]`: `gstreamer`, `gstreamer-app`, `ashpd`, `evdev`.
-6. `build.rs`: also skip `tsc` when `www/static/lib.js` is already committed (a fresh clone currently fails without `tsc`).
+6. `build.rs`: unchanged. `lib.js` is gitignored, so a build needs TypeScript (a fallback to an existing lib.js was tried and reverted).
 7. Desktop (Tauri) app: check it builds on Linux; adb transport already compiles.
 
 ## Order and acceptance
@@ -85,8 +85,11 @@ Verified on the dev box (Hyprland 0.57.2, RTX 3060, driver 620):
 - Back-to-back client sessions; server RSS flat at ~150 MB across 6 sessions (anon heap ~55–75 MB
   mid-stream; the rest is NVIDIA driver mappings and shared libs).
 - uinput mouse/pen land within 1 px on DP-1 and on the WEYLUS-1 headless output.
+- WEYLUS-1 headless capture at 1920x1080@90: no dropped frames, p99 12.6-13.4 ms (bar 13 ms), once
+  pacing moved from videorate to PipeWire `max-framerate`. With another program holding the GPU at
+  100% it fell to ~10-13 fps with 1 s gaps.
+- xdph paces only roughly below the output refresh (45 fps asked, ~57 delivered).
 
 Not yet verified:
-- Capturing WEYLUS-1 (needs one pick of WEYLUS-1 in the share picker), and 90 fps frame-interval stats on it.
 - Touch (multitouch DOWN would click the live desktop) and keyboard.
 - A real browser/tablet session, and Windows `cargo check` (needs a Windows box).

@@ -64,11 +64,12 @@ is the tested client.
 Verified so far on one machine (Hyprland 0.57.2, RTX 3060): capture to NVENC H.264 and H.265 to
 fMP4 end to end through the real server and a scripted WebSocket client; zero-copy DMA-BUF
 import; bitrate holding the cap; repeated client sessions with flat server memory; uinput mouse
-and pen landing on both a physical output and `WEYLUS-1`.
+and pen landing on both a physical output and `WEYLUS-1`; headless capture of `WEYLUS-1` at
+1920x1080@90 with no dropped frames and p99 frame interval 12.6-13.4 ms (moving test pattern, idle
+GPU). Under heavy load from other GPU programs the frame rate drops sharply.
 
 Not verified yet:
 
-- Capturing `WEYLUS-1` and frame-interval statistics at 90 fps on it.
 - Touch and keyboard input.
 - A real browser or tablet session.
 - That the Windows build still compiles with the Linux changes (needs a Windows machine).
@@ -167,9 +168,8 @@ Windows encoder is Rust over the `windows` crate, and the Linux encoder is GStre
 Rust bindings. On Linux the GStreamer development packages must be installed.
 
 The web client is TypeScript. `build.rs` compiles `ts/lib.ts` to `www/static/lib.js` with `tsc`
-(or `npx tsc`) whenever `lib.ts` is newer. If no TypeScript compiler is found and a
-`www/static/lib.js` already exists, the build uses it and prints a warning that it may be stale.
-`lib.js` is not checked in, so a fresh clone needs TypeScript (`npm i -g typescript`).
+(or `npx tsc`) whenever `lib.ts` is newer, and fails if neither is available. `lib.js` is not
+checked in, so a fresh clone needs TypeScript (`npm i -g typescript`).
 
 ### Desktop control panel (Tauri)
 
