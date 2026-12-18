@@ -7,6 +7,7 @@
 - `captrs_capture.rs` — **Windows** desktop capture via `captrs` (DXGI Desktop Duplication fallback). `CaptrsCapturable`/`CaptrsRecorder`; also `enable_dpi_awareness()` called from main.
 - `direct_dxgi.rs` — **Windows** Direct DXGI zero-copy GPU capture pipeline (`DirectDxgiCapturable`/`DirectDxgiRecorder`). Provides `capture_gpu` texture sharing.
 - `gpu_cursor.rs` — **Windows** shader cursor for the zero-copy path. Uses Desktop Duplication's pointer shape and position, with the GDI cursor as its fallback.
+- `portal.rs` — **Linux (Hyprland)** xdg-desktop-portal ScreenCast → PipeWire → one GStreamer pipeline that scales + encodes (NVENC → VA → x264/x265) on the GPU. Implements `Recorder::capture_encoded` (Annex-B AUs, not pixels); restore token in `<config>/weylus/portal_token`. See docs/PLAN-LINUX.md.
 - `win_ctx.rs` — **Windows** DXGI output enumeration (`WinCtx::get_outputs`, union rect of all monitors). Feeds both capture and `virtual_display::detect`.
 
 ## How it fits
@@ -16,7 +17,8 @@ The zero-copy path instead uses `Recorder::capture_gpu()` → `GpuFrame` (a raw 
 
 ## Gotchas & conventions
 - Heavy `cfg(target_os)` gating — the trait is cross-platform, impls are not. `Geometry::VirtualScreen` is Windows-only.
-- x11/core_graphics use raw FFI + `unsafe`; DXGI paths use `winapi`/`wio` COM ptrs. Cursor capture is a per-recorder flag.
+- Linux recorders encode inside their own pipeline, so `websocket.rs` feeds `capture_encoded` output to `video::VideoEncoder::push` (mux only).
+- DXGI paths use `winapi`/`wio` COM ptrs. Cursor capture is a per-recorder flag.
 - `Capturable` is `Box`-cloned via `BoxCloneCapturable` — keep `Clone` on new impls.
 
 ## When you change this

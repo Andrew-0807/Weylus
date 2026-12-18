@@ -9,6 +9,8 @@ pub mod captrs_capture;
 pub mod direct_dxgi;
 #[cfg(target_os = "windows")]
 pub mod gpu_cursor;
+#[cfg(target_os = "linux")]
+pub mod portal;
 #[cfg(target_os = "windows")]
 pub mod win_ctx;
 /// A GPU-resident captured frame for the zero-copy encode path (Windows DXGI + NVENC). Carries a
@@ -55,6 +57,21 @@ pub trait Recorder {
     ) -> Result<Option<GpuFrame>, Box<dyn Error>> {
         Ok(None)
     }
+
+    /// Linux: the recorder's own GStreamer pipeline captures *and* encodes (frames stay on the
+    /// GPU). Blocks up to `timeout`; `Ok(None)` = no new frame. `params` changing rebuilds it.
+    #[cfg(target_os = "linux")]
+    fn capture_encoded(
+        &mut self,
+        _timeout: std::time::Duration,
+        _params: &crate::video::EncodeParams,
+    ) -> Result<Option<crate::video::EncodedFrame>, Box<dyn Error>> {
+        Err("this source cannot encode".into())
+    }
+
+    /// Linux: ask the encoder for an IDR, e.g. when a fresh fMP4 stream must start.
+    #[cfg(target_os = "linux")]
+    fn request_keyframe(&mut self) {}
 }
 
 pub trait BoxCloneCapturable {
@@ -127,6 +144,9 @@ pub fn get_capturables() -> Vec<Box<dyn Capturable>> {
             capturables.push(Box::new(captr));
         }
     }
+
+    #[cfg(target_os = "linux")]
+    capturables.push(Box::new(portal::PortalCapturable::new()));
 
     capturables
 }

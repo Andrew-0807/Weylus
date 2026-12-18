@@ -524,6 +524,53 @@ fn handle_video<S: WeylusSender + Clone + 'static>(
             continue;
         }
 
+        // Linux: the recorder's pipeline already captured, scaled and encoded on the GPU. It
+        // paces itself (videorate), so pull as soon as a frame is ready; when we stop pulling
+        // (backlog above, or pause) its leaky queue drops raw frames, never encoded ones.
+        #[cfg(target_os = "linux")]
+        {
+            let params = crate::video::EncodeParams {
+                hevc: encoder_options.hevc,
+                usb_link: encoder_options.usb_link,
+                max_width,
+                max_height,
+                fps: (1.0 / frame_duration.as_secs_f64()).round() as u32,
+            };
+            let frame = match recorder.capture_encoded(CAPTURE_BLOCK, &params) {
+                Ok(Some(f)) => f,
+                Ok(None) => continue,
+                Err(err) => {
+                    warn!("Error capturing screen: {}", err);
+                    next_deadline = Instant::now() + CAPTURE_BLOCK;
+                    continue;
+                }
+            };
+            next_deadline = Instant::now();
+            if !video_encoder.as_ref().map_or(false, |e| e.matches(&frame)) {
+                // A fresh fMP4 stream must open on an IDR carrying the parameter sets.
+                if !frame.keyframe {
+                    recorder.request_keyframe();
+                    continue;
+                }
+                send_message(&mut sender, MessageOutbound::NewVideo);
+                let mut sender = sender.clone();
+                video_encoder = Some(VideoEncoder::new(&frame, move |data| {
+                    if let Err(err) = sender.send_video(data) {
+                        warn!("Failed to send video frame: {err}!");
+                    }
+                }));
+            }
+            video_encoder.as_mut().unwrap().push(&frame);
+            #[cfg(feature = "instrumentation")]
+            {
+                metrics.record_encode(0.0, frame.data.len(), 0);
+                if let Some(host) = metrics.maybe_flush() {
+                    send_message(&mut sender, MessageOutbound::HostMetrics(host));
+                }
+            }
+            continue;
+        }
+
         // Zero-copy GPU path: capture straight into a D3D11 texture and hand it to nvenc — no CPU
         // colour conversion, no system-memory copy. Same event-driven semantics (Ok(None) = no
         // change → skip). Falls back to the CPU path if the zero-copy encoder won't engage.
@@ -598,83 +645,86 @@ fn handle_video<S: WeylusSender + Clone + 'static>(
             continue;
         }
 
-        // Event-driven capture: block up to CAPTURE_BLOCK for a *real* change. `Ok(None)` means
-        // nothing changed within the window → skip encode/send entirely. This is the core win:
-        // a static desktop costs one cheap blocking DXGI call, not a full re-encode per tick.
-        let pixel_data = match recorder.capture_changed(CAPTURE_BLOCK) {
-            Ok(Some(px)) => px,
-            Ok(None) => continue,
-            Err(err) => {
-                warn!("Error capturing screen: {}", err);
-                continue;
-            }
-        };
-        next_deadline = Instant::now() + frame_duration;
-
+        #[cfg(not(target_os = "linux"))]
         {
-            let (width_in, height_in) = pixel_data.size();
-            let scale =
-                (max_width as f64 / width_in as f64).min(max_height as f64 / height_in as f64);
-            // Allow up to 4K+ native resolutions (4096x2560)
-            let scale_max = (4096.0 / width_in as f64).min(2560.0 / height_in as f64);
-            let scale = scale.min(scale_max);
-            let mut width_out = width_in;
-            let mut height_out = height_in;
-            if scale < 1.0 {
-                width_out = (width_out as f64 * scale) as usize;
-                height_out = (height_out as f64 * scale) as usize;
-            }
-            width_out -= width_out % 2;
-            height_out -= height_out % 2;
-            width_out = width_out.max(2);
-            height_out = height_out.max(2);
-            // video encoder is not setup or setup for encoding the wrong size: restart it
-            if video_encoder.is_none()
-                || !video_encoder
-                    .as_ref()
-                    .unwrap()
-                    .check_size(width_in, height_in, width_out, height_out)
+            // Event-driven capture: block up to CAPTURE_BLOCK for a *real* change. `Ok(None)` means
+            // nothing changed within the window → skip encode/send entirely. This is the core win:
+            // a static desktop costs one cheap blocking DXGI call, not a full re-encode per tick.
+            let pixel_data = match recorder.capture_changed(CAPTURE_BLOCK) {
+                Ok(Some(px)) => px,
+                Ok(None) => continue,
+                Err(err) => {
+                    warn!("Error capturing screen: {}", err);
+                    continue;
+                }
+            };
+            next_deadline = Instant::now() + frame_duration;
+
             {
-                send_message(&mut sender, MessageOutbound::NewVideo);
-                let mut sender = sender.clone();
-                #[cfg(feature = "instrumentation")]
-                let frame_bytes = frame_bytes.clone();
-                let res = VideoEncoder::new(
-                    width_in,
-                    height_in,
-                    width_out,
-                    height_out,
-                    move |data| {
-                        #[cfg(feature = "instrumentation")]
-                        frame_bytes.fetch_add(data.len(), std::sync::atomic::Ordering::Relaxed);
-                        if let Err(err) = sender.send_video(data) {
-                            warn!("Failed to send video frame: {err}!");
+                let (width_in, height_in) = pixel_data.size();
+                let scale =
+                    (max_width as f64 / width_in as f64).min(max_height as f64 / height_in as f64);
+                // Allow up to 4K+ native resolutions (4096x2560)
+                let scale_max = (4096.0 / width_in as f64).min(2560.0 / height_in as f64);
+                let scale = scale.min(scale_max);
+                let mut width_out = width_in;
+                let mut height_out = height_in;
+                if scale < 1.0 {
+                    width_out = (width_out as f64 * scale) as usize;
+                    height_out = (height_out as f64 * scale) as usize;
+                }
+                width_out -= width_out % 2;
+                height_out -= height_out % 2;
+                width_out = width_out.max(2);
+                height_out = height_out.max(2);
+                // video encoder is not setup or setup for encoding the wrong size: restart it
+                if video_encoder.is_none()
+                    || !video_encoder
+                        .as_ref()
+                        .unwrap()
+                        .check_size(width_in, height_in, width_out, height_out)
+                {
+                    send_message(&mut sender, MessageOutbound::NewVideo);
+                    let mut sender = sender.clone();
+                    #[cfg(feature = "instrumentation")]
+                    let frame_bytes = frame_bytes.clone();
+                    let res = VideoEncoder::new(
+                        width_in,
+                        height_in,
+                        width_out,
+                        height_out,
+                        move |data| {
+                            #[cfg(feature = "instrumentation")]
+                            frame_bytes.fetch_add(data.len(), std::sync::atomic::Ordering::Relaxed);
+                            if let Err(err) = sender.send_video(data) {
+                                warn!("Failed to send video frame: {err}!");
+                            }
+                        },
+                        encoder_options,
+                        std::ptr::null_mut(), // CPU path: no shared D3D11 device
+                    );
+                    match res {
+                        Ok(r) => video_encoder = Some(r),
+                        Err(e) => {
+                            warn!("{}", e);
+                            continue;
                         }
-                    },
-                    encoder_options,
-                    std::ptr::null_mut(), // CPU path: no shared D3D11 device
-                );
-                match res {
-                    Ok(r) => video_encoder = Some(r),
-                    Err(e) => {
-                        warn!("{}", e);
-                        continue;
+                    };
+                }
+                let video_encoder = video_encoder.as_mut().unwrap();
+                #[cfg(feature = "instrumentation")]
+                frame_bytes.store(0, std::sync::atomic::Ordering::Relaxed);
+                #[cfg(feature = "instrumentation")]
+                let encode_start = Instant::now();
+                video_encoder.encode(pixel_data);
+                #[cfg(feature = "instrumentation")]
+                {
+                    let encode_ms = encode_start.elapsed().as_secs_f64() * 1000.0;
+                    let bytes = frame_bytes.load(std::sync::atomic::Ordering::Relaxed);
+                    metrics.record_encode(encode_ms, bytes, 0);
+                    if let Some(host) = metrics.maybe_flush() {
+                        send_message(&mut sender, MessageOutbound::HostMetrics(host));
                     }
-                };
-            }
-            let video_encoder = video_encoder.as_mut().unwrap();
-            #[cfg(feature = "instrumentation")]
-            frame_bytes.store(0, std::sync::atomic::Ordering::Relaxed);
-            #[cfg(feature = "instrumentation")]
-            let encode_start = Instant::now();
-            video_encoder.encode(pixel_data);
-            #[cfg(feature = "instrumentation")]
-            {
-                let encode_ms = encode_start.elapsed().as_secs_f64() * 1000.0;
-                let bytes = frame_bytes.load(std::sync::atomic::Ordering::Relaxed);
-                metrics.record_encode(encode_ms, bytes, 0);
-                if let Some(host) = metrics.maybe_flush() {
-                    send_message(&mut sender, MessageOutbound::HostMetrics(host));
                 }
             }
         }

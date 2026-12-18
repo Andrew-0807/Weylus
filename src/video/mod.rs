@@ -14,34 +14,81 @@
 //! [`VideoEncoder`] keeps the same surface `websocket.rs` always called, so the transport,
 //! backpressure and encoder-caching logic above it is unchanged.
 
+#[cfg(target_os = "windows")]
 use std::error::Error;
+#[cfg(target_os = "windows")]
 use std::ffi::c_void;
+#[cfg(target_os = "windows")]
 use std::time::Instant;
 
+#[cfg(target_os = "windows")]
 use tracing::{info, warn};
+#[cfg(target_os = "windows")]
 use windows::core::Interface;
+#[cfg(target_os = "windows")]
 use windows::Win32::Foundation::HMODULE;
+#[cfg(target_os = "windows")]
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+#[cfg(target_os = "windows")]
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11Multithread, ID3D11Texture2D,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
 };
 
+#[cfg(target_os = "windows")]
 pub mod csc;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "windows")]
 pub mod mft;
 pub mod mux;
 
+#[cfg(target_os = "windows")]
 use csc::{Converter, CpuFormat};
+#[cfg(target_os = "linux")]
+pub use linux::{EncodeParams, EncodedFrame, VideoEncoder};
+#[cfg(target_os = "windows")]
 use mft::MfEncoder;
+#[cfg(target_os = "windows")]
 use mux::{Codec, Fmp4Muxer};
+
+/// Peak bitrate ceiling in bits/s.
+///
+/// Ported verbatim from the C encoder's `peak_bitrate_cap` (calibration knob, BUILD-SPEC D5):
+/// screen content is compressible but a busy desktop spikes hard, and an uncapped encoder emitted
+/// 164-571 Mbps bursts that stalled the link and showed as black/jitter on the client.
+pub fn peak_bitrate_cap(width: u32, height: u32, usb_link: bool) -> u32 {
+    let pixels = width as f64 * height as f64;
+    // Bits per pixel per frame, referenced to 60fps. Raise for quality, lower if the link saturates.
+    let bpp = if usb_link { 0.12 } else { 0.07 };
+    let bitrate = pixels * 60.0 * bpp;
+    let lo = 8_000_000.0;
+    let hi = if usb_link {
+        150_000_000.0
+    } else {
+        60_000_000.0
+    };
+    bitrate.clamp(lo, hi) as u32
+}
+
+/// Keyframe interval ~1s. Shared so both platforms recover from loss at the same pace.
+pub fn gop_frames(usb_link: bool) -> u32 {
+    if usb_link {
+        60
+    } else {
+        30
+    }
+}
 
 /// Frame-rate hint given to the encoder. Timestamps stay VFR millisecond-accurate; this only
 /// feeds the encoder's level and rate-control maths. The C encoder documented why it must not be
 /// left unset: derived from a 1/1000 time base it computed 1000fps, which forced an H.264 level
 /// Android decoders reject outright (black screen) or no valid level at all at 4K.
+#[cfg(target_os = "windows")]
 const FPS_HINT: u32 = 60;
 
 /// Where encoded fMP4 bytes go. `websocket.rs` supplies a closure that pushes them at the client.
+#[cfg(target_os = "windows")]
 type FrameSink = Box<dyn FnMut(&[u8])>;
 
 /// A borrowed view of one captured frame in system memory.
@@ -82,6 +129,7 @@ pub struct EncoderOptions {
     pub hevc: bool,
 }
 
+#[cfg(target_os = "windows")]
 pub struct VideoEncoder {
     width_in: usize,
     height_in: usize,
@@ -109,6 +157,7 @@ pub struct VideoEncoder {
     rgb_scratch: Vec<u8>,
 }
 
+#[cfg(target_os = "windows")]
 impl VideoEncoder {
     /// `d3d11_device` must be null (frames arrive as CPU pixels) or a live `ID3D11Device` that
     /// outlives the encoder. Every caller gets it from the recorder that owns the device, so it is
@@ -154,11 +203,11 @@ impl VideoEncoder {
         } else {
             Codec::H264
         };
-        let bitrate = mft::peak_bitrate_cap(w_out, h_out, options.usb_link);
+        let bitrate = peak_bitrate_cap(w_out, h_out, options.usb_link);
         // Keyframe interval ~1s. A long GOP saves bitrate but is a trap for a live client: any
         // dropped frame leaves the decoder without a valid reference until the next IDR, which
         // shows as a gray screen that only slowly repaints.
-        let gop = if options.usb_link { 60 } else { 30 };
+        let gop = gop_frames(options.usb_link);
         let allow_hardware = options.try_nvenc || options.try_mediafoundation;
 
         let open = |codec| {
@@ -349,6 +398,7 @@ impl VideoEncoder {
     }
 }
 
+#[cfg(target_os = "windows")]
 fn create_device() -> Result<ID3D11Device, Box<dyn Error>> {
     let mut device = None;
     unsafe {
@@ -368,6 +418,7 @@ fn create_device() -> Result<ID3D11Device, Box<dyn Error>> {
     device.ok_or_else(|| "D3D11CreateDevice returned no device".into())
 }
 
+#[cfg(target_os = "windows")]
 fn protect_multithread(device: &ID3D11Device) {
     if let Ok(context) = unsafe { device.GetImmediateContext() } {
         if let Ok(mt) = context.cast::<ID3D11Multithread>() {
@@ -376,7 +427,7 @@ fn protect_multithread(device: &ID3D11Device) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "windows"))]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};

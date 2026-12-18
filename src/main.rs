@@ -60,9 +60,6 @@ fn main() {
 
     #[cfg(target_os = "linux")]
     {
-        // make sure XInitThreads is called before any threading is done
-        weylus::capturable::x11::x11_init();
-
         if let Err(err) = gstreamer::init() {
             error!(
                 "Failed to initialize gstreamer, screen capturing will most likely not work \

@@ -48,25 +48,6 @@ pub struct Encoded {
     pub keyframe: bool,
 }
 
-/// Peak bitrate ceiling in bits/s.
-///
-/// Ported verbatim from the C encoder's `peak_bitrate_cap` (calibration knob, BUILD-SPEC D5):
-/// screen content is compressible but a busy desktop spikes hard, and an uncapped encoder emitted
-/// 164-571 Mbps bursts that stalled the link and showed as black/jitter on the client.
-pub fn peak_bitrate_cap(width: u32, height: u32, usb_link: bool) -> u32 {
-    let pixels = width as f64 * height as f64;
-    // Bits per pixel per frame, referenced to 60fps. Raise for quality, lower if the link saturates.
-    let bpp = if usb_link { 0.12 } else { 0.07 };
-    let bitrate = pixels * 60.0 * bpp;
-    let lo = 8_000_000.0;
-    let hi = if usb_link {
-        150_000_000.0
-    } else {
-        60_000_000.0
-    };
-    bitrate.clamp(lo, hi) as u32
-}
-
 /// Media Foundation must be started once per process. There is no matching `MFShutdown`: the
 /// encoder is created and destroyed per session, and tearing MF down under a surviving one would
 /// be worse than letting process exit reclaim it.
