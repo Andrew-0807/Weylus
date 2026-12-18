@@ -401,12 +401,17 @@ impl PortalRecorder {
             .ok_or("appsink missing")?;
         let src = pipeline.by_name("src").ok_or("pipewiresrc missing")?;
         let probe: Arc<[AtomicU32; 2]> = Default::default();
-        for (i, el) in [src.clone(), pipeline.by_name("q").unwrap()].into_iter().enumerate() {
+        for (i, el) in [src.clone(), pipeline.by_name("q").unwrap()]
+            .into_iter()
+            .enumerate()
+        {
             let p = probe.clone();
-            el.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-                p[i].fetch_add(1, Relaxed);
-                gst::PadProbeReturn::Ok
-            });
+            el.static_pad("src")
+                .unwrap()
+                .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                    p[i].fetch_add(1, Relaxed);
+                    gst::PadProbeReturn::Ok
+                });
         }
         let running = Running {
             probe,
