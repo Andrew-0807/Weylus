@@ -737,6 +737,8 @@ private class Decoder(
     private companion object {
         const val TAG = "WeylusNative"
         const val PERF_TAG = "WeylusPerf"
+        // Last resort when the decoder itself is too slow: ~60 ms at 144 fps of queued frames.
+        const val MAX_PENDING = 8
     }
 
     // WS binary frames split fMP4 boxes arbitrarily; buffer until a whole top-level box is present.
@@ -757,6 +759,9 @@ private class Decoder(
 
     // Access units parsed from mdat, waiting for a codec input buffer. Drained on the render thread.
     private val pending = ConcurrentLinkedQueue<ByteArray>()
+    // Set after a backlog drop: P-frames are discarded until a keyframe restarts the reference chain.
+    private var skipToKey = false
+    @Volatile private var dropped = 0L
     @Volatile private var running = true
 
     // perf counters
@@ -951,6 +956,8 @@ private class Decoder(
     // fragments). Ceiling: multi-sample fragments would need trun sample-size parsing to split AUs.
     private fun queueAccessUnit(buf: ByteArray, start: Int, end: Int) {
         val out = ByteArrayOutputStream(end - start)
+        val hevc = pendingMime == MediaFormat.MIMETYPE_VIDEO_HEVC
+        var key = false
         var p = start
         while (p + nalLengthSize <= end) {
             val len = when (nalLengthSize) {
@@ -961,12 +968,25 @@ private class Decoder(
             }
             p += nalLengthSize
             if (len <= 0 || p + len > end) break
+            // IRAP: HEVC nal_unit_type 16..23, H.264 type 5 (IDR).
+            val h = buf[p].toInt() and 0xFF
+            if (if (hevc) ((h shr 1) and 0x3F) in 16..23 else (h and 0x1F) == 5) key = true
             out.write(byteArrayOf(0, 0, 0, 1))
             out.write(buf, p, len)
             p += len
         }
         val au = out.toByteArray()
-        if (au.isNotEmpty()) pending.add(au)
+        if (au.isEmpty()) return
+        // The decoder is behind the stream: the host never sees this backlog, so latency would grow
+        // without bound. Drop the queued frames and resume at the next keyframe (gop 30).
+        if (pending.size >= MAX_PENDING) {
+            pending.clear()
+            skipToKey = true
+            dropped++
+        }
+        if (skipToKey && !key) return
+        skipToKey = false
+        pending.add(au)
     }
 
     private fun startRenderLoop() {
@@ -977,27 +997,35 @@ private class Decoder(
             var pts = 0L
             var au: ByteArray? = null // next frame; kept until the codec takes it, so order holds
             while (running) {
-                // Feed inputs.
-                val frame = au ?: pending.poll()
-                au = frame
-                if (frame != null) {
-                    val inIdx = c.dequeueInputBuffer(2000)
-                    if (inIdx >= 0) {
-                        val ib = c.getInputBuffer(inIdx)!!
-                        ib.clear()
-                        ib.put(frame)
-                        c.queueInputBuffer(inIdx, 0, frame.size, pts, 0)
-                        au = null
-                        pts += 11111 // ~90fps in us; monotonic timestamps, exact value irrelevant
-                        decodedIn++
-                    }
+                // Feed every queued frame the codec has room for: frames arrive in bursts.
+                var wait = 2000L
+                while (true) {
+                    val frame = au ?: pending.poll() ?: break
+                    au = frame
+                    val inIdx = c.dequeueInputBuffer(wait)
+                    wait = 0
+                    if (inIdx < 0) break
+                    val ib = c.getInputBuffer(inIdx)!!
+                    ib.clear()
+                    ib.put(frame)
+                    c.queueInputBuffer(inIdx, 0, frame.size, pts, 0)
+                    au = null
+                    pts += 11111 // ~90fps in us; monotonic timestamps, exact value irrelevant
+                    decodedIn++
                 }
                 // Drain outputs and present to the surface.
+                // Only the newest ready frame is presented: the host may send more frames than the
+                // panel refreshes, and presenting each one would back the decoder up.
                 var outIdx = c.dequeueOutputBuffer(info, 2000)
+                var last = -1
                 while (outIdx >= 0) {
-                    c.releaseOutputBuffer(outIdx, true) // render=true -> present
-                    rendered++
+                    if (last >= 0) c.releaseOutputBuffer(last, false)
+                    last = outIdx
                     outIdx = c.dequeueOutputBuffer(info, 0)
+                }
+                if (last >= 0) {
+                    c.releaseOutputBuffer(last, true) // render=true -> present
+                    rendered++
                 }
                 if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     val f = c.outputFormat
@@ -1021,7 +1049,7 @@ private class Decoder(
             val d = decodedIn
             val fps = ((r - renderedAtLastLog) * 1_000_000_000.0 / elapsed).toInt()
             val inRate = ((d - decodedAtLastLog) * 1_000_000_000.0 / elapsed).toInt()
-            Log.i(PERF_TAG, "native_fps=$fps decoded=$inRate res=${width}x${height}")
+            Log.i(PERF_TAG, "native_fps=$fps decoded=$inRate res=${width}x${height} backlog_drops=$dropped")
             onStats(fps, inRate, width, height)
             renderedAtLastLog = r
             decodedAtLastLog = d
