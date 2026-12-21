@@ -1,5 +1,4 @@
-/** Consolidated Settings overlay (Luminous Glass): startup, virtual display /
- *  driver + barrier status, Android app install, plus access code & quality. */
+/** Settings tab: startup, virtual display and driver, Android app, network and access, quality. */
 import { createSignal, onCleanup, onMount, Show, type JSX } from "solid-js";
 import {
   type BarrierStatus,
@@ -14,273 +13,179 @@ import {
   setLaunchOnLogin,
   getStartMinimized,
   setStartMinimized,
+  getVirtualDisplay,
   setVirtualDisplay,
+  getStatus,
   setAccessCode,
+  getQuality,
+  setQuality,
   getBarrierStatus,
   getWebPort,
   setWebPort,
 } from "../api";
-import { Well, Row, Button, Toggle, StatusPill, pageColumn } from "./ui";
+import { Section, Row, Toggle, AsyncButton, say, report, errText } from "./ui";
 
-/** Button that awaits an async op, shows an in-flight/disabled state, and
- *  surfaces the resolved string (or error) inline below the row. */
-function AsyncButton(props: {
-  variant?: "primary" | "ghost" | "danger";
-  disabled?: boolean;
-  label: string;
-  run: () => Promise<string>;
-  onResult: (msg: string, ok: boolean) => void;
-}) {
-  const [busy, setBusy] = createSignal(false);
-  const click = async () => {
-    setBusy(true);
-    try {
-      props.onResult(await props.run(), true);
-    } catch (e) {
-      props.onResult(String((e as any)?.message ?? e), false);
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <Button variant={props.variant ?? "ghost"} disabled={busy() || props.disabled} onClick={click}>
-      {busy() ? "…" : props.label}
-    </Button>
-  );
-}
-
-/** Small inline result line under an action group. */
-function Feedback(props: { msg: string; ok: boolean }) {
-  return (
-    <Show when={props.msg}>
-      <div class={`py-2 text-xs ${props.ok ? "text-ok" : "text-err"}`}>{props.msg}</div>
-    </Show>
-  );
-}
-
-export function SettingsSheet(props: {
-  onClose: () => void;
-  selectedSerial: string | null;
-  code: string;
-  setCode: (v: string) => void;
-  quality: QualitySettings;
-  patchQuality: (p: Partial<QualitySettings>) => void;
-  vd: boolean;
-  setVd: (v: boolean) => void;
-  vdMsg: string;
-  setVdMsg: (v: string) => void;
-}) {
+export function SettingsSheet(props: { selectedSerial: string | null }) {
   const [launchLogin, setLaunchLogin] = createSignal(false);
   const [autoStart, setAuto] = createSignal(false);
   const [startMin, setStartMin] = createSignal(false);
+  const [vd, setVd] = createSignal(false);
+  const [vdMsg, setVdMsg] = createSignal("");
   const [port, setPort] = createSignal(1701);
-  const [portError, setPortError] = createSignal<string | null>(null);
-  const [codeError, setCodeError] = createSignal<string | null>(null);
-
-  const [driverMsg, setDriverMsg] = createSignal({ msg: "", ok: true });
-  const [apkMsg, setApkMsg] = createSignal({ msg: "", ok: true });
+  const [code, setCode] = createSignal("");
+  const [quality, setQ] = createSignal<QualitySettings | null>(null);
   const [barrier, setBarrier] = createSignal<BarrierStatus | null>(null);
 
-  onMount(async () => {
-    setLaunchLogin(await getLaunchOnLogin());
-    setAuto(await getAutoStart());
-    setStartMin(await getStartMinimized());
-    setPort(await getWebPort());
+  onMount(() => {
+    // The barrier only matters while a virtual monitor is attached; it is quiet otherwise.
+    const poll = () => vd() && getBarrierStatus().then(setBarrier, () => setBarrier(null));
+    // All at once, each on its own: one slow or failing read must not hold back the rest.
+    const load = <T,>(p: Promise<T>, set: (v: T) => void) =>
+      p.then(set).catch((e) => say(errText(e), false));
+    load(getLaunchOnLogin(), setLaunchLogin);
+    load(getAutoStart(), setAuto);
+    load(getStartMinimized(), setStartMin);
+    load(getVirtualDisplay(), (v) => {
+      setVd(v);
+      poll();
+    });
+    load(getWebPort(), setPort);
+    load(getStatus(), (s) => setCode(s.access_code ?? ""));
+    load(getQuality(), setQ);
 
-    const poll = async () => setBarrier(await getBarrierStatus());
-    poll();
     const id = setInterval(poll, 1500);
     onCleanup(() => clearInterval(id));
   });
 
+  /** A switch whose new value is shown at once and rolled back if saving fails. */
+  const saveToggle =
+    (set: (v: boolean) => void, save: (v: boolean) => Promise<unknown>) => (v: boolean) => {
+      set(v);
+      save(v).catch((e) => {
+        set(!v);
+        say(errText(e), false);
+      });
+    };
+
   const barrierLine = (): JSX.Element => {
-    if (!props.vd) return <span class="text-fg-muted">No virtual display active.</span>;
     const b = barrier();
-    if (!b) return <span class="text-fg-muted">Checking cursor barrier…</span>;
-    if (b.active) return <StatusPill state="ok" label="Cursor locked to real displays" />;
-    // armed but the hook thread hasn't installed yet — transient, not a failure.
-    if (b.armed) return <span class="text-fg-muted">Arming cursor barrier…</span>;
+    if (!b) return "Checking the cursor barrier.";
+    if (b.active) return "The cursor stays on your real displays.";
+    // armed but the hook thread hasn't installed yet: transient, not a failure.
+    if (b.armed) return "Arming the cursor barrier.";
     // not armed with no error = intentionally off (e.g. a device is streaming).
-    if (!b.last_error) return <span class="text-fg-muted">Cursor barrier inactive.</span>;
-    return (
-      <span class="inline-flex items-center gap-1.5 text-xs font-medium text-warn">
-        <span class="h-2 w-2 rounded-full bg-current" />
-        Not armed — {b.last_error}
-      </span>
-    );
+    if (!b.last_error) return "The cursor barrier is off while a tablet streams.";
+    return <span class="text-warn">The cursor barrier is not armed: {b.last_error}</span>;
   };
 
   return (
-    <div class="fixed inset-0 z-50 overflow-y-auto bg-[var(--surface)]">
-      <div
-        class={pageColumn}
-        style={{ animation: "sheet-in 440ms cubic-bezier(0.32,0.72,0,1)" }}
-      >
-        <header class="flex items-center justify-between">
-          <span class="text-base font-semibold">Settings</span>
-          <button
-            class="text-fg-muted hover:text-fg text-xl leading-none"
-            aria-label="Close settings"
-            onClick={props.onClose}
-          >
-            ×
-          </button>
-        </header>
+    <>
+      <Section title="startup">
+        <Row label="Start on login" sub="Open this panel when you sign in.">
+          <Toggle label="Start on login" checked={launchLogin()} onChange={saveToggle(setLaunchLogin, setLaunchOnLogin)} />
+        </Row>
+        <Row label="Start the server automatically" sub="Begin streaming as soon as the panel opens.">
+          <Toggle label="Start the server automatically" checked={autoStart()} onChange={saveToggle(setAuto, setAutoStart)} />
+        </Row>
+        <Row label="Start minimized to the tray" sub="Launch hidden; open it from the tray icon.">
+          <Toggle label="Start minimized to the tray" checked={startMin()} onChange={saveToggle(setStartMin, setStartMinimized)} />
+        </Row>
+      </Section>
 
-        {/* Startup */}
-        <Well title="Startup">
-          <Row label="Start on login" sub="launch the app on Windows login">
-            <Toggle
-              checked={launchLogin()}
-              onChange={(v) => {
-                setLaunchLogin(v);
-                setLaunchOnLogin(v);
-              }}
-            />
-          </Row>
-          <Row label="Start server automatically" sub="begin streaming when the app opens">
-            <Toggle
-              checked={autoStart()}
-              onChange={(v) => {
-                setAuto(v);
-                setAutoStart(v);
-              }}
-            />
-          </Row>
-          <Row label="Start minimized to tray" sub="launch hidden; open from the tray icon">
-            <Toggle
-              checked={startMin()}
-              onChange={(v) => {
-                setStartMin(v);
-                setStartMinimized(v);
-              }}
-            />
-          </Row>
-        </Well>
-
-        {/* Virtual display / driver */}
-        <Well title="Virtual display">
-          <Row
+      <Section title="virtual display">
+        <Row
+          label="Virtual monitor"
+          sub={vdMsg() || (vd() ? barrierLine() : "Off detaches it from the desktop. The driver stays installed.")}
+        >
+          <Toggle
             label="Virtual monitor"
-            sub={props.vdMsg || "off detaches it from the desktop; driver stays installed"}
-          >
-            <Toggle
-              checked={props.vd}
-              onChange={async (v) => {
-                props.setVd(v);
-                try {
-                  props.setVdMsg(await setVirtualDisplay(v));
-                } catch (e) {
-                  props.setVd(!v); // command rejected (e.g. driver absent) — revert
-                  props.setVdMsg(String((e as any)?.message ?? e));
-                }
-              }}
-            />
-          </Row>
-          <Row label="Display driver" sub="required for the virtual monitor">
-            <div class="flex gap-2">
-              <AsyncButton
-                variant="primary"
-                label="Install"
-                run={installDriver}
-                onResult={(msg, ok) => setDriverMsg({ msg, ok })}
-              />
-              <AsyncButton
-                variant="danger"
-                label="Uninstall"
-                run={uninstallDriver}
-                onResult={(msg, ok) => setDriverMsg({ msg, ok })}
-              />
-            </div>
-          </Row>
-          <Feedback msg={driverMsg().msg} ok={driverMsg().ok} />
-          <div class="py-2.5 text-xs">{barrierLine()}</div>
-        </Well>
+            checked={vd()}
+            onChange={async (v) => {
+              setVd(v);
+              try {
+                setVdMsg(await setVirtualDisplay(v));
+              } catch (e) {
+                setVd(!v); // command rejected (e.g. driver absent): revert
+                setVdMsg(errText(e));
+              }
+            }}
+          />
+        </Row>
+        <Row label="Display driver" sub="Needed for the virtual monitor.">
+          <AsyncButton label="install" busyLabel="installing" run={installDriver} />
+          <AsyncButton variant="danger" label="uninstall" busyLabel="removing" run={uninstallDriver} />
+        </Row>
+      </Section>
 
-        {/* Android app */}
-        <Well title="Android app">
-          <Row
-            label="Weylus APK"
-            sub={props.selectedSerial ? "install on the selected device" : "select a device first"}
-          >
-            <div class="flex gap-2">
-              <AsyncButton
-                variant="primary"
-                label="Install"
-                disabled={!props.selectedSerial}
-                run={() => installApk(props.selectedSerial!)}
-                onResult={(msg, ok) => setApkMsg({ msg, ok })}
-              />
-              <AsyncButton
-                variant="danger"
-                label="Uninstall"
-                disabled={!props.selectedSerial}
-                run={() => uninstallApk(props.selectedSerial!)}
-                onResult={(msg, ok) => setApkMsg({ msg, ok })}
-              />
-            </div>
-          </Row>
-          <Feedback msg={apkMsg().msg} ok={apkMsg().ok} />
-        </Well>
+      <Section title="android app">
+        <Row
+          label="Weylus for Android"
+          sub={props.selectedSerial ? "Installs on the tablet picked under devices." : "Pick a tablet under devices first."}
+        >
+          <AsyncButton
+            label="install"
+            busyLabel="installing"
+            disabled={!props.selectedSerial}
+            run={() => installApk(props.selectedSerial!)}
+          />
+          <AsyncButton
+            variant="danger"
+            label="uninstall"
+            busyLabel="removing"
+            disabled={!props.selectedSerial}
+            run={() => uninstallApk(props.selectedSerial!)}
+          />
+        </Row>
+      </Section>
 
-        {/* Network & Access */}
-        <Well title="Network & Access">
-          <Row label="Server port" sub="web streaming & USB tunnel port">
-            <input
-              type="number"
-              min="1024"
-              max="65535"
-              class="w-24 rounded-small bg-well px-2 py-1 text-sm text-fg"
-              value={port()}
-              onInput={(e) => setPort(Number(e.currentTarget.value))}
-              onChange={async () => {
-                setPortError(null);
-                try {
-                  await setWebPort(port());
-                } catch (e: any) {
-                  setPortError(typeof e === "string" ? e : e?.message ?? "Invalid port");
-                }
-              }}
-            />
-          </Row>
-          <Show when={portError()}>
-            <div class="py-2 text-xs text-err">{portError()}</div>
-          </Show>
-          <Row label="Access code" sub="blank = open access">
-            <input
-              type="text"
-              class="w-32 rounded-small bg-well px-2 py-1 text-sm text-fg"
-              placeholder="none"
-              value={props.code}
-              onInput={(e) => props.setCode(e.currentTarget.value)}
-              onChange={async () => {
-                setCodeError(null);
-                try {
-                  await setAccessCode(props.code || null);
-                } catch (e: any) {
-                  setCodeError(typeof e === "string" ? e : e?.message ?? "Could not set the code");
-                }
-              }}
-            />
-          </Row>
-          <Show when={codeError()}>
-            <div class="py-2 text-xs text-err">{codeError()}</div>
-          </Show>
-        </Well>
+      <Section title="network and access">
+        <Row label="Server port" sub="Used for streaming and the usb tunnel." for="port">
+          <input
+            id="port"
+            name="port"
+            type="number"
+            inputmode="numeric"
+            min="1024"
+            max="65535"
+            class="field field--num num"
+            value={port()}
+            onInput={(e) => setPort(Number(e.currentTarget.value))}
+            onChange={() => setWebPort(port()).then(() => say("port saved"), (e) => say(errText(e), false))}
+          />
+        </Row>
+        <Row label="Access code" sub="Leave blank to let any tablet connect." for="code">
+          <input
+            id="code"
+            name="access-code"
+            type="text"
+            autocomplete="off"
+            class="field"
+            placeholder="none"
+            value={code()}
+            onInput={(e) => setCode(e.currentTarget.value)}
+            onChange={() => setAccessCode(code() || null).then(() => say("access code saved"), (e) => say(errText(e), false))}
+          />
+        </Row>
+      </Section>
 
-        {/* Quality */}
-        <Well title="Quality">
-          <Row label="USB link" sub="steady high quality, adaptive off">
-            <Toggle
-              checked={props.quality.usb_link}
-              onChange={(v) => props.patchQuality({ usb_link: v })}
-            />
-          </Row>
-          {/* Resolution / fps live in the per-device Profile editor — the single
-              home for the video axis. No read-only echo here (it could silently
-              disagree with the active device's Profile). */}
-        </Well>
-      </div>
-    </div>
+      <Show when={quality()}>
+        {(q) => (
+          <Section title="quality">
+            <Row label="USB link" sub="Steady high quality over the cable; adaptive quality off.">
+              <Toggle
+                label="USB link"
+                checked={q().usb_link}
+                onChange={(v) => {
+                  const next = { ...q(), usb_link: v };
+                  setQ(next);
+                  report(setQuality(next));
+                }}
+              />
+            </Row>
+            {/* Resolution and fps live in the device's profile: one home for the video settings. */}
+          </Section>
+        )}
+      </Show>
+    </>
   );
 }

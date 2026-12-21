@@ -1,5 +1,5 @@
-/** Per-device Profile editor: source × input × video axes (profile.rs),
- *  with the three presets (Drawing / Second Display / Custom). */
+/** Per-device profile: source, input and video (profile.rs), with the
+ *  three presets (Drawing, Second Display, Custom). */
 import { createSignal, For, Show, createEffect, onCleanup, onMount } from "solid-js";
 import {
   type Profile,
@@ -16,7 +16,7 @@ import {
   listMonitors,
   getPanelSize,
 } from "../api";
-import { Well, Row, Button } from "./ui";
+import { Section, Row, Button, Segmented, say, errText } from "./ui";
 
 const SOURCES: { v: Source; label: string }[] = [
   { v: "primary", label: "Mirror monitor" },
@@ -24,9 +24,9 @@ const SOURCES: { v: Source; label: string }[] = [
   { v: "virtual-sole", label: "Virtual only (headless)" },
 ];
 const DOWNSCALE: { v: string; label: string }[] = [
-  { v: "1", label: "None" },
-  { v: "1.5", label: "1.5x" },
-  { v: "2", label: "2x" },
+  { v: "1", label: "native" },
+  { v: "1.5", label: "1.5× smaller" },
+  { v: "2", label: "2× smaller" },
 ];
 
 /** Panel size divided by `factor`, rounded to even pixels (video codecs need even sizes). */
@@ -41,29 +41,6 @@ const INPUTS: { v: Input; label: string }[] = [
   { v: "stylus", label: "Stylus (pressure)" },
 ];
 
-function Segmented<T extends string>(props: {
-  value: T;
-  options: { v: T; label: string }[];
-  onChange: (v: T) => void;
-}) {
-  return (
-    <div class="flex flex-wrap gap-1.5">
-      <For each={props.options}>
-        {(o) => (
-          <button
-            onClick={() => props.onChange(o.v)}
-            class={`rounded-small px-2.5 py-1.5 text-xs transition-colors duration-200 ${
-              props.value === o.v ? "bg-accent text-white" : "bg-well text-fg hover:bg-well-hover"
-            }`}
-          >
-            {o.label}
-          </button>
-        )}
-      </For>
-    </div>
-  );
-}
-
 export function ProfileEditor(props: { device: DeviceInfo }) {
   const [profile, setLocal] = createSignal<Profile>(getPresets().Drawing);
   const [monitors, setMonitors] = createSignal<MonitorInfo[]>([]);
@@ -77,7 +54,7 @@ export function ProfileEditor(props: { device: DeviceInfo }) {
     const unlisten = await onProfileChanged((serial) => {
       if (serial !== props.device.serial) return;
       clearTimeout(liveTimer);
-      getProfile(serial).then(setLocal);
+      getProfile(serial).then(setLocal, (e) => say(errText(e), false));
       setLive({ msg: "Updated from the tablet", ok: true });
     });
     onCleanup(unlisten);
@@ -85,7 +62,7 @@ export function ProfileEditor(props: { device: DeviceInfo }) {
       const mons = await listMonitors();
       setMonitors(mons);
     } catch (e) {
-      console.warn("Failed to load monitors", e);
+      say(`Could not list monitors: ${errText(e)}`, false);
     }
   });
   onCleanup(() => clearTimeout(liveTimer));
@@ -95,11 +72,11 @@ export function ProfileEditor(props: { device: DeviceInfo }) {
     const serial = props.device.serial;
     clearTimeout(liveTimer);
     setLive({ msg: "", ok: true });
-    getProfile(serial).then(setLocal);
+    getProfile(serial).then(setLocal, (e) => say(errText(e), false));
     setPanel(null);
     getPanelSize(serial)
       .then(setPanel)
-      .catch((e) => console.warn("Failed to read the tablet panel size", e));
+      .catch((e) => say(`Could not read the tablet's screen size: ${errText(e)}`, false));
   });
 
   // The Downscale option the current size matches, or "" for a custom size.
@@ -155,9 +132,13 @@ export function ProfileEditor(props: { device: DeviceInfo }) {
   };
 
   const save = async () => {
-    await setProfile(props.device.serial, profile());
-    setSaved(true);
-    setTimeout(() => setSaved(false), 2500);
+    try {
+      await setProfile(props.device.serial, profile());
+      setSaved(true);
+      setTimeout(() => setSaved(false), 2500);
+    } catch (e) {
+      say(errText(e), false);
+    }
   };
 
   const saveAsCustom = () => {
@@ -166,113 +147,90 @@ export function ProfileEditor(props: { device: DeviceInfo }) {
     setTimeout(() => setCustomSaved(false), 2500);
   };
 
-  const currentPresets = () => getPresets();
+  const num = (id: string, label: string, value: number, set: (n: number) => void) => (
+    <input
+      id={id}
+      name={id}
+      type="number"
+      inputmode="numeric"
+      aria-label={label}
+      class="field field--num num"
+      value={value}
+      onInput={(e) => set(+e.currentTarget.value)}
+    />
+  );
 
   return (
-    <Well title={`Profile — ${props.device.label}`}>
-      <Row label="Preset" sub="quick starting points">
-        <div class="flex flex-wrap gap-1.5">
-          <For each={Object.keys(currentPresets())}>
-            {(name) => (
-              <Button variant="ghost" onClick={() => applyPreset(name)}>
-                {name}
-              </Button>
-            )}
-          </For>
-        </div>
+    <Section
+      title={
+        <>
+          profile for <span class="proper">{props.device.label}</span>
+        </>
+      }
+    >
+      <Row label="Start from" sub="Fills in the settings below.">
+        <For each={Object.keys(getPresets())}>
+          {(name) => <Button onClick={() => applyPreset(name)}>{name}</Button>}
+        </For>
       </Row>
 
-      <div class="flex flex-col gap-1.5 py-2.5">
-        <span class="text-sm text-fg">Source</span>
-        <Segmented value={profile().source} options={SOURCES} onChange={(v) => patch({ source: v })} />
-      </div>
+      <Row label="Source">
+        <Segmented name="source" label="Source" value={profile().source} options={SOURCES} onChange={(v) => patch({ source: v })} />
+      </Row>
 
       <Show when={profile().source === "primary" && monitors().length > 0}>
-        <Row label="Target monitor" sub="select which physical display to mirror">
+        <Row label="Monitor to mirror" for="monitor">
           <select
-            class="max-w-full rounded-small bg-well px-2 py-1 text-sm text-fg"
-            value={profile().monitor ?? (monitors()[0]?.id || "DISPLAY1")}
+            id="monitor"
+            name="monitor"
+            class="field"
+            value={profile().monitor ?? monitors()[0]?.id}
             onChange={(e) => patch({ monitor: e.currentTarget.value })}
           >
-            <For each={monitors()}>
-              {(m) => (
-                <option value={m.id}>
-                  {m.label}
-                </option>
-              )}
-            </For>
+            <For each={monitors()}>{(m) => <option value={m.id}>{m.label}</option>}</For>
           </select>
         </Row>
       </Show>
 
-      <div class="flex flex-col gap-1.5 py-2.5">
-        <span class="text-sm text-fg">Input</span>
-        <Segmented value={profile().input} options={INPUTS} onChange={(v) => patch({ input: v })} />
-      </div>
+      <Row label="Input">
+        <Segmented name="input" label="Input" value={profile().input} options={INPUTS} onChange={(v) => patch({ input: v })} />
+      </Row>
 
-      <Row label="Resolution">
-        <input
-          type="number"
-          class="tnum w-16 rounded-small bg-well px-2 py-1 text-right text-sm text-fg"
-          value={profile().video.width}
-          onInput={(e) => patchVideo({ width: +e.currentTarget.value })}
-        />
-        <span class="text-fg-muted">×</span>
-        <input
-          type="number"
-          class="tnum w-16 rounded-small bg-well px-2 py-1 text-right text-sm text-fg"
-          value={profile().video.height}
-          onInput={(e) => patchVideo({ height: +e.currentTarget.value })}
-        />
+      <Row label="Resolution" for="width">
+        {num("width", "Width", profile().video.width, (width) => patchVideo({ width }))}
+        <span class="times" aria-hidden="true">×</span>
+        {num("height", "Height", profile().video.height, (height) => patchVideo({ height }))}
       </Row>
 
       <Show when={panel()}>
         {(p) => (
-          <>
-            <Row label="Native" sub="the tablet's panel size">
-              <Button variant="ghost" onClick={() => patchVideo(scaled(p(), 1))}>
-                {`Native (${p()[0]}×${p()[1]})`}
-              </Button>
-            </Row>
-            <Row label="Downscale" sub="same aspect ratio, faster stream">
-              <Segmented
-                value={downscale()}
-                options={DOWNSCALE}
-                onChange={(v) => patchVideo(scaled(p(), +v))}
-              />
-            </Row>
-          </>
+          <Row label="Scale" sub={`The tablet's panel is ${p()[0]}×${p()[1]}. Smaller streams faster.`}>
+            <Segmented
+              name="scale"
+              label="Scale"
+              value={downscale()}
+              options={DOWNSCALE}
+              onChange={(v) => patchVideo(scaled(p(), +v))}
+            />
+          </Row>
         )}
       </Show>
 
-      <Row label="Frame rate" sub="target fps">
-        <input
-          type="number"
-          class="tnum w-16 rounded-small bg-well px-2 py-1 text-right text-sm text-fg"
-          value={profile().video.fps}
-          onInput={(e) => patchVideo({ fps: +e.currentTarget.value })}
-        />
+      <Row label="Frame rate" sub="Frames per second." for="fps">
+        {num("fps", "Frame rate", profile().video.fps, (fps) => patchVideo({ fps }))}
       </Row>
 
-      <Show when={live().msg}>
-        <div role="status" class={`py-2 text-xs ${live().ok ? "text-ok" : "text-err"}`}>
+      <div class="row row--actions">
+        <p role="status" class="row__sub" classList={{ "text-error": !live().ok }}>
           {live().msg}
+        </p>
+        <div class="row__ctl">
+          <Button onClick={saveAsCustom}>{customSaved() ? "saved as custom" : "save as custom preset"}</Button>
+          <Button variant="primary" onClick={save}>
+            {saved() ? "profile saved" : "save profile"}
+          </Button>
         </div>
-      </Show>
-
-      <div class="flex flex-wrap items-center justify-between gap-2 py-2.5">
-        <Button variant="ghost" onClick={saveAsCustom}>
-          <Show when={customSaved()} fallback="Save as Custom preset">
-            Custom preset saved ✓
-          </Show>
-        </Button>
-
-        <Button variant="primary" onClick={save}>
-          <Show when={saved()} fallback="Save profile">
-            Profile saved ✓
-          </Show>
-        </Button>
       </div>
-    </Well>
+    </Section>
   );
 }

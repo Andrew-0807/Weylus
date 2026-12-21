@@ -1,56 +1,85 @@
-/** Luminous Glass primitives: the shared vocabulary from DESIGN.md.
- *  Window-filling page, divided sections, iOS pill toggles, accent buttons. */
-import { type JSX, type ParentProps, splitProps } from "solid-js";
+/** Ultraviolet primitives (DESIGN.md): hairline sections, pill controls, one shared notice line. */
+import { createSignal, For, type JSX, type ParentProps, Show, splitProps } from "solid-js";
 
-/** Centered, readable content column shared by the main view and Settings. */
-export const pageColumn = "mx-auto flex w-full max-w-[720px] flex-col gap-6 px-5 py-4";
+/** Readable text of whatever a Tauri command rejected with. */
+export const errText = (e: unknown) => (typeof e === "string" ? e : String((e as any)?.message ?? e));
 
-/** The window's scrolling surface. */
-export function Sheet(props: ParentProps) {
+// One status line for the whole window, so a failed save is never silent.
+const [notice, setNotice] = createSignal<{ msg: string; ok: boolean } | null>(null);
+let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+export function say(msg: string, ok = true) {
+  clearTimeout(noticeTimer);
+  setNotice({ msg, ok });
+  if (ok) noticeTimer = setTimeout(() => setNotice(null), 4000);
+}
+/** Runs a fire-and-forget command; reports a rejection instead of dropping it. */
+export const report = (p: Promise<unknown>) => p.catch((e) => say(errText(e), false));
+
+export function Notice() {
   return (
-    <div class="h-full overflow-y-auto">
-      <div class={pageColumn}>{props.children}</div>
+    <div class="notice" role="status" aria-live="polite">
+      <Show when={notice()}>
+        {(n) => (
+          <p class="notice__line" classList={{ "is-error": !n().ok }}>
+            <span>{n().msg}</span>
+            <button type="button" class="link" onClick={() => setNotice(null)}>
+              dismiss
+            </button>
+          </p>
+        )}
+      </Show>
     </div>
   );
 }
 
-/** A titled section whose rows are separated by hairlines. */
-export function Well(props: ParentProps<{ title?: string }>) {
+/** A titled group of rows parted by hairlines. */
+export function Section(props: ParentProps<{ title: JSX.Element; aside?: JSX.Element }>) {
   return (
-    <section class="flex min-w-0 flex-col gap-2">
-      {props.title && <h2 class="text-sm font-semibold text-fg">{props.title}</h2>}
-      <div class="divide-y divide-hairline border-t border-hairline">{props.children}</div>
+    <section class="section">
+      <header class="section__head">
+        <h2>{props.title}</h2>
+        {props.aside}
+      </header>
+      <div class="rows">{props.children}</div>
     </section>
   );
 }
 
-/** A single labelled row inside a section. Controls wrap below the label when space runs out. */
-export function Row(props: ParentProps<{ label?: string; sub?: string }>) {
+/** A labelled row; the control sits right and wraps under the label when the window is narrow. */
+export function Row(props: ParentProps<{ label?: string; sub?: JSX.Element; for?: string }>) {
   return (
-    <div class="flex min-h-[44px] flex-wrap items-center justify-between gap-x-3 gap-y-2 py-2.5">
-      <div class="flex min-w-[min(100%,10rem)] flex-1 flex-col">
-        {props.label && <span class="text-sm text-fg">{props.label}</span>}
-        {props.sub && <span class="text-xs text-fg-muted">{props.sub}</span>}
+    <div class="row">
+      <div class="row__text">
+        <Show when={props.label}>
+          {props.for ? (
+            <label class="row__label" for={props.for}>
+              {props.label}
+            </label>
+          ) : (
+            <span class="row__label">{props.label}</span>
+          )}
+        </Show>
+        <Show when={props.sub}>
+          <span class="row__sub">{props.sub}</span>
+        </Show>
       </div>
-      <div class="flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2">{props.children}</div>
+      <div class="row__ctl">{props.children}</div>
     </div>
   );
 }
 
 interface BtnProps extends JSX.ButtonHTMLAttributes<HTMLButtonElement> {
-  variant?: "primary" | "ghost" | "danger";
+  variant?: "primary" | "quiet" | "danger";
+  busy?: boolean;
 }
 export function Button(props: BtnProps) {
-  const [local, rest] = splitProps(props, ["variant", "class", "children"]);
-  const styles = {
-    primary: "bg-accent text-white hover:bg-accent-hover active:bg-accent-active",
-    ghost: "bg-well text-fg hover:bg-well-hover",
-    danger: "bg-[var(--err)] text-white hover:brightness-110",
-  };
+  const [local, rest] = splitProps(props, ["variant", "busy", "class", "children", "disabled"]);
   return (
     <button
-      class={`rounded-control px-3.5 py-2 text-sm font-medium transition-colors duration-200
-              disabled:opacity-40 disabled:pointer-events-none ${styles[local.variant ?? "ghost"]} ${local.class ?? ""}`}
+      type="button"
+      class={`btn btn--${local.variant ?? "quiet"} ${local.class ?? ""}`}
+      aria-busy={local.busy || undefined}
+      disabled={local.disabled || local.busy}
       {...rest}
     >
       {local.children}
@@ -58,38 +87,79 @@ export function Button(props: BtnProps) {
   );
 }
 
-/** iOS-style pill toggle, fills accent when on. */
-export function Toggle(props: { checked: boolean; onChange: (v: boolean) => void; disabled?: boolean }) {
+/** Button that awaits a command, shows it is working, and reports the result on the notice line. */
+export function AsyncButton(props: {
+  variant?: "primary" | "quiet" | "danger";
+  disabled?: boolean;
+  label: string;
+  busyLabel: string;
+  run: () => Promise<string>;
+}) {
+  const [busy, setBusy] = createSignal(false);
+  const click = async () => {
+    setBusy(true);
+    try {
+      say(await props.run());
+    } catch (e) {
+      say(errText(e), false);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Button variant={props.variant} disabled={props.disabled} busy={busy()} onClick={click}>
+      {busy() ? props.busyLabel : props.label}
+    </Button>
+  );
+}
+
+/** On/off switch drawn as a pill. */
+export function Toggle(props: {
+  checked: boolean;
+  onChange: (v: boolean) => void;
+  label: string;
+  disabled?: boolean;
+}) {
   return (
     <button
+      type="button"
       role="switch"
+      class="switch"
       aria-checked={props.checked}
+      aria-label={props.label}
       disabled={props.disabled}
       onClick={() => props.onChange(!props.checked)}
-      class={`relative h-[26px] w-[44px] shrink-0 rounded-full transition-colors duration-200
-              disabled:opacity-40 ${props.checked ? "bg-accent" : "bg-well-hover"}`}
     >
-      <span
-        class="absolute top-[3px] h-5 w-5 rounded-full bg-white shadow transition-all duration-200 ease-ios"
-        style={{ left: props.checked ? "21px" : "3px" }}
-      />
+      <span class="switch__thumb" />
     </button>
   );
 }
 
-/** Status pill (connected / connecting / disconnected). */
-export function StatusPill(props: { state: "ok" | "warn" | "err" | "idle"; label: string }) {
-  const color = () =>
-    ({
-      ok: "text-ok",
-      warn: "text-warn",
-      err: "text-err",
-      idle: "text-fg-muted",
-    })[props.state];
+/** One choice from a few, as a row of pills (native radios underneath). */
+export function Segmented<T extends string>(props: {
+  name: string;
+  label: string;
+  value: T;
+  options: { v: T; label: string }[];
+  onChange: (v: T) => void;
+}) {
   return (
-    <span class={`inline-flex items-center gap-1.5 text-xs font-medium ${color()}`}>
-      <span class={`h-2 w-2 rounded-full bg-current ${props.state === "warn" ? "animate-pulse" : ""}`} />
-      {props.label}
-    </span>
+    <fieldset class="seg">
+      <legend class="visually-hidden">{props.label}</legend>
+      <For each={props.options}>
+        {(o) => (
+          <label class="seg__opt">
+            <input
+              type="radio"
+              name={props.name}
+              value={o.v}
+              checked={props.value === o.v}
+              onChange={() => props.onChange(o.v)}
+            />
+            <span>{o.label}</span>
+          </label>
+        )}
+      </For>
+    </fieldset>
   );
 }
