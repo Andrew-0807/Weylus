@@ -632,6 +632,9 @@ fn handle_video<S: WeylusSender + Clone + 'static>(
                 Ok(None) => continue,
                 Err(err) => {
                     warn!("Error capturing screen (gpu): {}", err);
+                    // Recovery recreates the capturer's D3D11 device, and the encoder must be
+                    // rebuilt on it: textures from another device fail to convert (E_INVALIDARG).
+                    video_encoder = None;
                     continue;
                 }
             };
