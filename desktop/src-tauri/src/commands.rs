@@ -193,12 +193,12 @@ fn status_of(inner: &Inner) -> ServerStatus {
 
 // ── Server lifecycle ─────────────────────────────────────────────────────────
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_status(state: State<SharedState>) -> ServerStatus {
     status_of(&state.inner.lock().unwrap())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn start_server(state: State<SharedState>) -> Result<ServerStatus, String> {
     let mut inner = state.inner.lock().unwrap();
     if inner.running {
@@ -221,7 +221,7 @@ pub fn start_server(state: State<SharedState>) -> Result<ServerStatus, String> {
     Ok(status_of(&inner))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn stop_server(state: State<SharedState>) -> ServerStatus {
     let mut inner = state.inner.lock().unwrap();
     if inner.running {
@@ -233,12 +233,12 @@ pub fn stop_server(state: State<SharedState>) -> ServerStatus {
 
 // ── Start-in-tray toggle ──────────────────────────────────────────────────────
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_start_minimized(state: State<SharedState>) -> bool {
     state.inner.lock().unwrap().config.start_minimized
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_start_minimized(value: bool, state: State<SharedState>) {
     let mut inner = state.inner.lock().unwrap();
     inner.config.start_minimized = value;
@@ -247,12 +247,12 @@ pub fn set_start_minimized(value: bool, state: State<SharedState>) {
 
 // ── Web port ────────────────────────────────────────────────────────────────
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_web_port(state: State<SharedState>) -> u16 {
     state.inner.lock().unwrap().config.web_port
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_web_port(port: u16, state: State<SharedState>) -> Result<(), String> {
     if port < 1024 {
         return Err("Port must be between 1024 and 65535".into());
@@ -266,7 +266,7 @@ pub fn set_web_port(port: u16, state: State<SharedState>) -> Result<(), String> 
 
 // ── Access code ──────────────────────────────────────────────────────────────
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_access_code(code: Option<String>, state: State<SharedState>) {
     let mut inner = state.inner.lock().unwrap();
     inner.config.access_code = code.filter(|c| !c.is_empty());
@@ -275,12 +275,12 @@ pub fn set_access_code(code: Option<String>, state: State<SharedState>) {
 
 // ── Per-device profiles ──────────────────────────────────────────────────────
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_profile(serial: String) -> Profile {
     ProfileStore::load(&serial)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_profile(serial: String, profile: Profile) -> Result<(), String> {
     ProfileStore::save(&serial, &profile).map_err(|e| e.to_string())
 }
@@ -296,7 +296,7 @@ pub async fn get_panel_size(serial: String) -> Result<(u32, u32), String> {
 
 // ── Quality toggles ──────────────────────────────────────────────────────────
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_quality(state: State<SharedState>) -> QualitySettings {
     let inner = state.inner.lock().unwrap();
     QualitySettings {
@@ -308,7 +308,7 @@ pub fn get_quality(state: State<SharedState>) -> QualitySettings {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_quality(quality: QualitySettings, state: State<SharedState>) {
     let mut inner = state.inner.lock().unwrap();
     inner.config.usb_link = quality.usb_link;
@@ -1110,7 +1110,7 @@ fn install_driver_blocking(app: AppHandle) -> Result<String, String> {
     driver_setup::install_report(class, pipe_ready, &nodes, &output)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 #[cfg(not(target_os = "windows"))]
 pub fn install_driver(_app: AppHandle) -> Result<String, String> {
     Err("Driver install is Windows-only.".into())
@@ -1136,7 +1136,7 @@ fn uninstall_driver_blocking() -> Result<String, String> {
     driver_setup::uninstall_report(class, &remaining, &output)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 #[cfg(not(target_os = "windows"))]
 pub fn uninstall_driver() -> Result<String, String> {
     Err("Driver uninstall is Windows-only.".into())
@@ -1144,12 +1144,12 @@ pub fn uninstall_driver() -> Result<String, String> {
 
 // ── Auto-start (start server on launch) ─────────────────────────────────────────
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_auto_start(state: State<SharedState>) -> bool {
     state.inner.lock().unwrap().config.auto_start
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_auto_start(value: bool, state: State<SharedState>) {
     let mut inner = state.inner.lock().unwrap();
     inner.config.auto_start = value;
@@ -1158,12 +1158,12 @@ pub fn set_auto_start(value: bool, state: State<SharedState>) {
 
 // ── Launch on login (OS autostart, via plugin) ──────────────────────────────────
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_launch_on_login(app: AppHandle) -> Result<bool, String> {
     app.autolaunch().is_enabled().map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_launch_on_login(value: bool, app: AppHandle) -> Result<(), String> {
     let mgr = app.autolaunch();
     if value {
@@ -1175,7 +1175,7 @@ pub fn set_launch_on_login(value: bool, app: AppHandle) -> Result<(), String> {
 
 // ── Cursor-barrier status ────────────────────────────────────────────────────────
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_barrier_status() -> weylus::virtual_display::BarrierStatus {
     weylus::virtual_display::barrier_status()
 }
@@ -1189,7 +1189,7 @@ pub struct MonitorInfo {
     pub is_virtual: bool,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 #[cfg(target_os = "windows")]
 pub fn list_monitors() -> Vec<MonitorInfo> {
     use weylus::capturable::win_ctx::WinCtx;
@@ -1219,7 +1219,7 @@ pub fn list_monitors() -> Vec<MonitorInfo> {
         .collect()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 #[cfg(not(target_os = "windows"))]
 pub fn list_monitors() -> Vec<MonitorInfo> {
     vec![]
