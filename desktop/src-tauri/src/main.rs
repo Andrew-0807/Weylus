@@ -104,6 +104,7 @@ fn main() {
             commands::get_virtual_display,
             commands::list_devices,
             commands::resolve_new_device,
+            commands::set_auto_connect,
             commands::open_device_app,
             commands::apply_profile,
             commands::get_web_port,

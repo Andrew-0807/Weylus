@@ -419,18 +419,34 @@ pub async fn list_devices() -> Result<Vec<DeviceInfo>, String> {
     blocking(|| Ok(device_snapshot())).await
 }
 
-/// Persist the chosen preset for a first-contact device and (if still plugged)
-/// re-launch its shell in the new role.
+/// Saves the chosen preset for a first-contact device, starts the server if needed, and opens
+/// the shell on it in that role. Auto-connect starts off: you turn it on per device.
 #[tauri::command]
 pub async fn resolve_new_device(
     serial: String,
     preset: Profile,
     app: AppHandle,
 ) -> Result<(), String> {
+    let preset = Profile {
+        auto_connect: false,
+        ..preset
+    };
     blocking(move || {
+        start_server(app.state::<SharedState>())?;
         app.state::<weylus::transport::watcher::DeviceWatcher>()
             .resolve_new_device(&serial, &preset)
-            .map_err(|e| format!("Could not save the profile for {serial}: {e}"))
+            .map_err(|e| format!("Could not open the app on {serial}: {e}"))
+    })
+    .await
+}
+
+/// Turns opening the shell on plug-in on or off for one device.
+#[tauri::command]
+pub async fn set_auto_connect(serial: String, on: bool, app: AppHandle) -> Result<(), String> {
+    blocking(move || {
+        app.state::<weylus::transport::watcher::DeviceWatcher>()
+            .set_auto_connect(&serial, on)
+            .map_err(|e| format!("Could not save auto-connect for {serial}: {e}"))
     })
     .await
 }
