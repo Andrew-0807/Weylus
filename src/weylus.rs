@@ -70,7 +70,9 @@ impl Weylus {
             },
         );
 
-        match receiver_startup.blocking_recv() {
+        // block_in_place: callers such as the desktop panel's async commands run on a tokio
+        // worker, where a bare blocking_recv panics. Outside a runtime it calls the closure.
+        match tokio::task::block_in_place(|| receiver_startup.blocking_recv()) {
             Ok(WebStartUpMessage::Start) => (),
             Ok(WebStartUpMessage::Error(err_msg)) => {
                 if web_thread.join().is_err() {
@@ -113,5 +115,20 @@ impl Weylus {
 impl Drop for Weylus {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn start_works_from_a_runtime_worker() {
+        let mut config = crate::config::default_config();
+        config.bind_address = "127.0.0.1".parse().unwrap();
+        config.web_port = 0;
+        let mut weylus = Weylus::new();
+        assert_eq!(weylus.start(&config, |_| {}), Ok(()));
+        tokio::task::block_in_place(|| weylus.stop());
     }
 }
