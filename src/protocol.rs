@@ -78,6 +78,8 @@ pub enum MessageOutbound {
     /// `#[cfg(feature = "instrumentation")]`; in the default build it is never constructed.
     /// The client tolerates never receiving it. See `src/metrics.rs` for the schema.
     HostMetrics(HostMetricsSummary),
+    /// Sent when the host PC enters or exits standby (suspend / display off).
+    HostStandby(bool),
 }
 
 /// Client-side performance numbers reported to the host (BUILD-SPEC D12 / "Measurement

@@ -57,6 +57,17 @@
             </div>
             <div id="debug_hud_raw_box" class="debug-hud__raw hide"></div>
         </div>
+        <div id="standby_overlay" class="standby-overlay standby-overlay--black hide" aria-hidden="true">
+            <div class="standby-overlay__aura" aria-hidden="true"></div>
+            <div class="standby-overlay__content">
+                <div class="standby-overlay__mark-wrap">
+                    <img class="standby-overlay__mark weylus-mark" src="weylus-mark.png" alt="" />
+                </div>
+                <div id="standby_clock" class="standby-overlay__clock"></div>
+                <div id="standby_date" class="standby-overlay__date"></div>
+                <div id="standby_hint" class="standby-overlay__hint">Standby · Tap to wake</div>
+            </div>
+        </div>
         <div id="connection_overlay" class="connection-overlay connection-overlay--connecting hide">
             <div class="connection-overlay__card glass-panel">
                 <div class="connection-overlay__mark">
@@ -133,6 +144,39 @@
                         <span class="toggle__track"><span class="toggle__thumb"></span></span>
                     </span>
                 </label>
+
+                <label class="toggle-row">
+                    <span class="toggle-row__label">Follow PC Standby<span class="toggle-row__sub">Standby when PC sleeps or turns display off</span></span>
+                    <span class="toggle">
+                        <input type="checkbox" id="standby_follow_pc" />
+                        <span class="toggle__track"><span class="toggle__thumb"></span></span>
+                    </span>
+                </label>
+
+                <div class="field-group field-group--col">
+                    <label class="field-label" for="standby_timer">Standby Timer</label>
+                    <div class="select-wrap">
+                        <select id="standby_timer">
+                            <option value="0" selected>Off</option>
+                            <option value="30">30 seconds</option>
+                            <option value="60">1 minute</option>
+                            <option value="120">2 minutes</option>
+                            <option value="300">5 minutes</option>
+                            <option value="600">10 minutes</option>
+                            <option value="900">15 minutes</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div class="field-group field-group--col">
+                    <label class="field-label" for="standby_style">Standby Style</label>
+                    <div class="select-wrap">
+                        <select id="standby_style">
+                            <option value="black" selected>Black Screen</option>
+                            <option value="animated">Animated Standby</option>
+                        </select>
+                    </div>
+                </div>
 
                 <label class="toggle-row">
                     <span class="toggle-row__label">Battery Saver<span class="toggle-row__sub">Half resolution, 30 fps</span></span>

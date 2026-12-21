@@ -160,6 +160,8 @@ class Settings {
     client_name_input: HTMLInputElement;
     debug_position_select: HTMLSelectElement;
     ui_size_select: HTMLSelectElement;
+    standby_timer_select: HTMLSelectElement;
+    standby_style_select: HTMLSelectElement;
     check_aggressive_seek: HTMLInputElement;
     custom_input_areas: CustomInputAreas;
     settings: HTMLElement;
@@ -178,6 +180,8 @@ class Settings {
         this.client_name_input = document.getElementById("client_name") as HTMLInputElement;
         this.debug_position_select = document.getElementById("debug_position") as HTMLSelectElement;
         this.ui_size_select = document.getElementById("ui_size") as HTMLSelectElement;
+        this.standby_timer_select = document.getElementById("standby_timer") as HTMLSelectElement;
+        this.standby_style_select = document.getElementById("standby_style") as HTMLSelectElement;
         this.frame_rate_input.oninput = () => {
             this.frame_rate_output.value = Math.round(frame_rate_scale(this.frame_rate_input.valueAsNumber)).toString();
         }
@@ -334,6 +338,34 @@ class Settings {
             this.toggle_energysaving((e.target as HTMLInputElement).checked);
         };
 
+        let standby_follow_chk = this.checks.get("standby_follow_pc");
+        if (standby_follow_chk) {
+            standby_follow_chk.onchange = () => {
+                this.sync_standby_controls();
+                this.save_settings();
+                if (standby_follow_chk.checked) {
+                    set_standby_active(host_in_standby);
+                } else {
+                    set_standby_active(false);
+                    reset_standby_timer();
+                }
+            };
+        }
+        if (this.standby_timer_select) {
+            this.standby_timer_select.onchange = () => {
+                this.save_settings();
+                reset_standby_timer();
+            };
+        }
+        if (this.standby_style_select) {
+            this.standby_style_select.onchange = () => {
+                this.save_settings();
+                apply_standby_style(this.standby_style_select.value);
+            };
+        }
+        this.sync_standby_controls();
+        apply_standby_style(this.standby_style_select ? this.standby_style_select.value : "black");
+
         this.checks.get("battery_saver").onchange = () => {
             this.save_settings();
             this.send_server_config();
@@ -468,6 +500,10 @@ class Settings {
         settings["client_name"] = this.client_name_input.value;
         if (this.ui_size_select)
             settings["ui_size"] = this.ui_size_select.value;
+        if (this.standby_timer_select)
+            settings["standby_timer"] = this.standby_timer_select.value;
+        if (this.standby_style_select)
+            settings["standby_style"] = this.standby_style_select.value;
         if (this.debug_position_select)
             settings["debug_position"] = this.debug_position_select.value;
         localStorage.setItem("settings", JSON.stringify(settings));
@@ -530,6 +566,10 @@ class Settings {
 
             if (this.ui_size_select && settings["ui_size"])
                 this.ui_size_select.value = settings["ui_size"];
+            if (this.standby_timer_select && settings["standby_timer"] !== undefined)
+                this.standby_timer_select.value = settings["standby_timer"];
+            if (this.standby_style_select && settings["standby_style"])
+                this.standby_style_select.value = settings["standby_style"];
 
             let debug_pos = settings["debug_position"] || "top-right";
             if (this.debug_position_select)
@@ -564,6 +604,12 @@ class Settings {
             log(LogLevel.DEBUG, "Failed to load settings.")
             return;
         }
+    }
+
+    sync_standby_controls() {
+        let follow = this.checks.get("standby_follow_pc")?.checked ?? false;
+        if (this.standby_timer_select)
+            this.standby_timer_select.disabled = follow;
     }
 
     stretched_video() {
@@ -1683,6 +1729,11 @@ function handle_messages(
                     on_pong(msg["Pong"]);
                 else if ("HostMetrics" in msg)
                     perf_on_host_metrics(msg["HostMetrics"]);
+                else if ("HostStandby" in msg) {
+                    host_in_standby = !!msg["HostStandby"];
+                    if (settings && settings.checks.get("standby_follow_pc")?.checked)
+                        set_standby_active(host_in_standby);
+                }
                 else if ("Error" in msg)
                     alert(msg["Error"]);
                 else if ("ConfigError" in msg) {
@@ -1729,6 +1780,91 @@ function handle_messages(
             }
         }
     }
+}
+
+let host_in_standby = false;
+let standby_active = false;
+let standby_idle_timer: number | null = null;
+let standby_clock_timer: number | null = null;
+
+function apply_standby_style(style: string) {
+    let overlay = document.getElementById("standby_overlay");
+    if (!overlay)
+        return;
+    overlay.classList.toggle("standby-overlay--animated", style === "animated");
+    overlay.classList.toggle("standby-overlay--black", style !== "animated");
+}
+
+function update_standby_clock() {
+    let now = new Date();
+    let el = document.getElementById("standby_clock");
+    if (el) {
+        let h = String(now.getHours()).padStart(2, "0");
+        let m = String(now.getMinutes()).padStart(2, "0");
+        el.textContent = `${h}:${m}`;
+    }
+    let date_el = document.getElementById("standby_date");
+    if (date_el) {
+        date_el.textContent = now.toLocaleDateString(undefined, {
+            weekday: "long",
+            month: "short",
+            day: "numeric",
+        });
+    }
+}
+
+function set_standby_active(active: boolean) {
+    if (standby_active === active)
+        return;
+    standby_active = active;
+    let overlay = document.getElementById("standby_overlay");
+    if (overlay) {
+        overlay.classList.toggle("hide", !active);
+        overlay.setAttribute("aria-hidden", active ? "false" : "true");
+    }
+    if (active) {
+        let hint = document.getElementById("standby_hint");
+        if (hint) {
+            let waiting_pc = !!(settings?.checks.get("standby_follow_pc")?.checked && host_in_standby);
+            hint.textContent = waiting_pc ? "Standby · Waiting for PC" : "Standby · Tap to wake";
+        }
+        update_standby_clock();
+        if (standby_clock_timer === null)
+            standby_clock_timer = window.setInterval(update_standby_clock, 15000);
+        if (settings && settings.webSocket && settings.webSocket.readyState === WebSocket.OPEN)
+            settings.webSocket.send('"PauseVideo"');
+    } else {
+        if (standby_clock_timer !== null) {
+            window.clearInterval(standby_clock_timer);
+            standby_clock_timer = null;
+        }
+        if (settings && settings.video_enabled() && settings.webSocket && settings.webSocket.readyState === WebSocket.OPEN)
+            settings.webSocket.send('"ResumeVideo"');
+    }
+}
+
+function reset_standby_timer() {
+    if (standby_idle_timer !== null) {
+        window.clearTimeout(standby_idle_timer);
+        standby_idle_timer = null;
+    }
+    if (!settings)
+        return;
+    if (settings.checks.get("standby_follow_pc")?.checked)
+        return;
+    let secs = settings.standby_timer_select ? Number(settings.standby_timer_select.value) : 0;
+    if (secs > 0) {
+        standby_idle_timer = window.setTimeout(() => {
+            standby_idle_timer = null;
+            set_standby_active(true);
+        }, secs * 1000);
+    }
+}
+
+function on_standby_activity() {
+    if (standby_active && !(settings?.checks.get("standby_follow_pc")?.checked && host_in_standby))
+        set_standby_active(false);
+    reset_standby_timer();
 }
 
 function check_apis() {
@@ -1954,7 +2090,7 @@ function connect() {
         update_link_quality();
         start_ping();
         webSocket.send('"GetCapturableList"');
-        if (!settings.video_enabled())
+        if (!settings.video_enabled() || standby_active)
             webSocket.send('"PauseVideo"');
         settings.send_server_config();
     };
@@ -2052,7 +2188,7 @@ function init() {
         if (!is_connected) return;
         if (document.hidden) {
             webSocket.send('"PauseVideo"');
-        } else if (settings.video_enabled()) {
+        } else if (settings.video_enabled() && !standby_active) {
             webSocket.send('"ResumeVideo"');
         }
     };
@@ -2062,9 +2198,18 @@ function init() {
         if (webSocket) webSocket.close();
     };
 
+    document.addEventListener("pointerdown", on_standby_activity, { passive: true });
+    document.addEventListener("pointermove", on_standby_activity, { passive: true });
+    document.addEventListener("keydown", on_standby_activity, { passive: true });
+    document.addEventListener("touchstart", on_standby_activity, { passive: true });
+    let standby_overlay = document.getElementById("standby_overlay");
+    if (standby_overlay)
+        standby_overlay.onclick = on_standby_activity;
+
     connect();
     frame_rate_stats();
     perf_init();
+    reset_standby_timer();
 }
 
 // object-fit: fill; <-- this is unfortunately not supported on iOS, so we use the following
