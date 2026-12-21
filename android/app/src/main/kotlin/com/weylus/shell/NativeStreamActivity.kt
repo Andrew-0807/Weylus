@@ -309,7 +309,8 @@ class NativeStreamActivity : Activity() {
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP ->
                 sock.send(pointerJson("pointerup", event, event.actionIndex, w, h, true, false))
             MotionEvent.ACTION_CANCEL ->
-                sock.send(pointerJson("pointercancel", event, event.actionIndex, w, h, false, false))
+                for (i in 0 until event.pointerCount)
+                    sock.send(pointerJson("pointercancel", event, i, w, h, false, false))
         }
     }
 
@@ -974,21 +975,21 @@ private class Decoder(
             val info = MediaCodec.BufferInfo()
             val c = codec ?: return@thread
             var pts = 0L
+            var au: ByteArray? = null // next frame; kept until the codec takes it, so order holds
             while (running) {
                 // Feed inputs.
-                val au = pending.poll()
-                if (au != null) {
+                val frame = au ?: pending.poll()
+                au = frame
+                if (frame != null) {
                     val inIdx = c.dequeueInputBuffer(2000)
                     if (inIdx >= 0) {
                         val ib = c.getInputBuffer(inIdx)!!
                         ib.clear()
-                        ib.put(au)
-                        c.queueInputBuffer(inIdx, 0, au.size, pts, 0)
+                        ib.put(frame)
+                        c.queueInputBuffer(inIdx, 0, frame.size, pts, 0)
+                        au = null
                         pts += 11111 // ~90fps in us; monotonic timestamps, exact value irrelevant
                         decodedIn++
-                    } else {
-                        // No input buffer free; requeue and let the drain below make room.
-                        pending.add(au)
                     }
                 }
                 // Drain outputs and present to the surface.
@@ -1037,27 +1038,6 @@ private class Decoder(
     }
 
     // --- box helpers --------------------------------------------------------
-
-    // Recursively find the first child box of [type] within [start,end). Returns its
-    // payload [start,end) (i.e. inside the box header). Handles nested container boxes.
-    private fun findBox(buf: ByteArray, start: Int, end: Int, type: String): Pair<Int, Int>? {
-        var p = start
-        while (p + 8 <= end) {
-            val size = readU32(buf, p).toInt()
-            if (size < 8 || p + size > end) return null
-            val t = String(buf, p + 4, 4, Charsets.US_ASCII)
-            if (t == type) return Pair(p + 8, p + size)
-            // Recurse into known container boxes on the avcC path.
-            if (t in CONTAINER_BOXES) {
-                findBox(buf, p + 8, p + size, type)?.let { return it }
-            } else if (t == "avc1" || t == "avc3") {
-                // Sample entries have a fixed 78-byte header before child boxes (incl. avcC).
-                findBox(buf, p + 8 + 78, p + size, type)?.let { return it }
-            }
-            p += size
-        }
-        return null
-    }
 
     // Parse frame_crop-adjusted width/height from an SPS NAL. Minimal Exp-Golomb reader; enough
     // for the fields we need. Returns null on any parse trouble (we fall back to configured size).
@@ -1144,8 +1124,6 @@ private fun toAnnexB(nals: List<ByteArray>): ByteArray {
     for (n in nals) { out.write(byteArrayOf(0, 0, 0, 1)); out.write(n) }
     return out.toByteArray()
 }
-
-private val CONTAINER_BOXES = setOf("moov", "trak", "mdia", "minf", "stbl", "stsd")
 
 private fun readU32(b: ByteArray, o: Int): Long =
     ((b[o].toLong() and 0xFF) shl 24) or ((b[o + 1].toLong() and 0xFF) shl 16) or

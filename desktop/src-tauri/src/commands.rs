@@ -49,19 +49,11 @@ pub struct ServerStatus {
     pub access_code: Option<String>,
 }
 
-/// Quality toggles surfaced in the panel (maps to Config.usb_link + Profile.video).
-/// Only `usb_link` is consumed today (see `set_quality`); the rest are part of the
-/// stable UI payload shape and persisted per-device via the Profile editor.
+/// Quality toggles surfaced in the panel. Resolution and fps live in the per-device Profile.
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-#[allow(dead_code)]
 pub struct QualitySettings {
     /// `usb_link` in `config.rs`: steady high quality, adaptive OFF.
     pub usb_link: bool,
-    /// client-side adaptive quality on/off (inverse of usb_link; UI-only today).
-    pub adaptive: bool,
-    pub width: u32,
-    pub height: u32,
-    pub fps: u32,
 }
 
 /// One adb device as the UI sees it (mirrors `adb::AdbDevice` + known flag).
@@ -83,12 +75,16 @@ pub struct DeviceInfo {
 pub struct AppState {
     inner: Mutex<Inner>,
     pub web_port_atomic: Arc<AtomicU16>,
+    /// The access code the watcher hands to tablets it opens.
+    pub access_code: Arc<Mutex<Option<String>>>,
 }
 
 struct Inner {
     weylus: Weylus,
     config: Config,
     running: bool,
+    /// Why the saved settings could not be loaded, until the user was told.
+    config_error: Option<String>,
     /// Emits server events to the panel. Set once during app setup.
     app: Option<AppHandle>,
 }
@@ -122,16 +118,23 @@ impl AppState {
 impl Default for AppState {
     fn default() -> Self {
         // Load the persisted config, falling back to clap defaults (no file yet).
-        let config = config::read_config().unwrap_or_else(config::default_config);
+        let (config, config_error) = match config::read_config() {
+            Ok(config) => (config, None),
+            Err(err) => (None, Some(err)),
+        };
+        let config = config.unwrap_or_else(config::default_config);
+        let access_code = Arc::new(Mutex::new(config.access_code.clone()));
         let web_port_atomic = Arc::new(AtomicU16::new(config.web_port));
         Self {
             inner: Mutex::new(Inner {
                 weylus: Weylus::new(),
                 config,
                 running: false,
+                config_error,
                 app: None,
             }),
             web_port_atomic,
+            access_code,
         }
     }
 }
@@ -204,7 +207,19 @@ pub fn start_server(state: State<SharedState>) -> Result<ServerStatus, String> {
     if inner.running {
         return Ok(status_of(&inner));
     }
+    // Reported once instead of starting: the defaults have no access code. Starting again is the
+    // user's decision to go on without the damaged settings.
+    if let Some(err) = inner.config_error.take() {
+        return Err(format!(
+            "{err}. Your access code and other settings were reset. Check them, then start again."
+        ));
+    }
     config::write_config(&inner.config);
+    start_locked(&mut inner)?;
+    Ok(status_of(&inner))
+}
+
+fn start_locked(inner: &mut Inner) -> Result<(), String> {
     let config = inner.config.clone();
     let app = inner.app.clone();
     // ponytail: UInputInaccessible (Linux only) is dropped — this app is Windows-first and
@@ -218,7 +233,41 @@ pub fn start_server(state: State<SharedState>) -> Result<ServerStatus, String> {
         })
         .map_err(|e| format!("Failed to start server: {e}"))?;
     inner.running = true;
-    Ok(status_of(&inner))
+    Ok(())
+}
+
+/// Changes a setting the server reads only at start: restarts a running server with it, and moves
+/// connected tablets over. If the server cannot start with it, the old setting is restored.
+fn change_server_config(app: &AppHandle, change: impl FnOnce(&mut Config)) -> Result<(), String> {
+    let state = app.state::<SharedState>();
+    let result = {
+        let mut inner = state.inner.lock().unwrap();
+        let old = inner.config.clone();
+        change(&mut inner.config);
+        let mut result = Ok(());
+        if inner.running {
+            inner.weylus.stop();
+            inner.running = false;
+            result = start_locked(&mut inner);
+            if result.is_err() {
+                inner.config = old;
+                if let Err(e) = start_locked(&mut inner) {
+                    result = Err(e);
+                }
+            }
+        }
+        config::write_config(&inner.config);
+        state
+            .web_port_atomic
+            .store(inner.config.web_port, Ordering::Relaxed);
+        *state.access_code.lock().unwrap() = inner.config.access_code.clone();
+        let _ = app.emit("server-status-changed", inner.running);
+        result
+    };
+    if let Some(watcher) = app.try_state::<weylus::transport::watcher::DeviceWatcher>() {
+        watcher.refresh_connected();
+    }
+    result
 }
 
 #[tauri::command]
@@ -253,24 +302,19 @@ pub fn get_web_port(state: State<SharedState>) -> u16 {
 }
 
 #[tauri::command]
-pub fn set_web_port(port: u16, state: State<SharedState>) -> Result<(), String> {
+pub async fn set_web_port(port: u16, app: AppHandle) -> Result<(), String> {
     if port < 1024 {
         return Err("Port must be between 1024 and 65535".into());
     }
-    let mut inner = state.inner.lock().unwrap();
-    inner.config.web_port = port;
-    state.web_port_atomic.store(port, Ordering::Relaxed);
-    config::write_config(&inner.config);
-    Ok(())
+    blocking(move || change_server_config(&app, |c| c.web_port = port)).await
 }
 
 // ── Access code ──────────────────────────────────────────────────────────────
 
 #[tauri::command]
-pub fn set_access_code(code: Option<String>, state: State<SharedState>) {
-    let mut inner = state.inner.lock().unwrap();
-    inner.config.access_code = code.filter(|c| !c.is_empty());
-    config::write_config(&inner.config);
+pub async fn set_access_code(code: Option<String>, app: AppHandle) -> Result<(), String> {
+    let code = code.filter(|c| !c.is_empty());
+    blocking(move || change_server_config(&app, |c| c.access_code = code)).await
 }
 
 // ── Per-device profiles ──────────────────────────────────────────────────────
@@ -301,22 +345,12 @@ pub fn get_quality(state: State<SharedState>) -> QualitySettings {
     let inner = state.inner.lock().unwrap();
     QualitySettings {
         usb_link: inner.config.usb_link,
-        adaptive: !inner.config.usb_link,
-        width: 2560,
-        height: 1440,
-        fps: 90,
     }
 }
 
 #[tauri::command]
-pub fn set_quality(quality: QualitySettings, state: State<SharedState>) {
-    let mut inner = state.inner.lock().unwrap();
-    inner.config.usb_link = quality.usb_link;
-    config::write_config(&inner.config);
-    // ponytail: width/height/fps belong to the *active device's* Profile.video,
-    // not global Config, and the panel has no "active device" concept wired to
-    // this command yet — so only the usb_link knob is persisted here. The
-    // ProfileEditor already saves resolution/fps per device via set_profile.
+pub async fn set_quality(quality: QualitySettings, app: AppHandle) -> Result<(), String> {
+    blocking(move || change_server_config(&app, |c| c.usb_link = quality.usb_link)).await
 }
 
 // ── Virtual display ──────────────────────────────────────────────────────────
@@ -381,16 +415,24 @@ pub fn device_snapshot() -> Vec<DeviceInfo> {
 }
 
 #[tauri::command]
-pub fn list_devices() -> Vec<DeviceInfo> {
-    device_snapshot()
+pub async fn list_devices() -> Result<Vec<DeviceInfo>, String> {
+    blocking(|| Ok(device_snapshot())).await
 }
 
 /// Persist the chosen preset for a first-contact device and (if still plugged)
-/// re-launch its shell in the new role. Calls the watcher's free-fn resolver.
+/// re-launch its shell in the new role.
 #[tauri::command]
-pub fn resolve_new_device(serial: String, preset: Profile, state: State<SharedState>) {
-    let web_port = state.inner.lock().unwrap().config.web_port;
-    weylus::transport::watcher::resolve_new_device(&serial, preset, web_port);
+pub async fn resolve_new_device(
+    serial: String,
+    preset: Profile,
+    app: AppHandle,
+) -> Result<(), String> {
+    blocking(move || {
+        app.state::<weylus::transport::watcher::DeviceWatcher>()
+            .resolve_new_device(&serial, &preset)
+            .map_err(|e| format!("Could not save the profile for {serial}: {e}"))
+    })
+    .await
 }
 
 /// Applies `profile` to the stream running on `serial`. Returns `false` when none is running.
@@ -427,19 +469,24 @@ pub async fn open_device_app(serial: String, app: AppHandle) -> Result<ServerSta
 // ── Bundled APK install / uninstall ────────────────────────────────────────────
 
 #[tauri::command]
-pub fn install_apk(serial: String, app: AppHandle) -> Result<String, String> {
+pub async fn install_apk(serial: String, app: AppHandle) -> Result<String, String> {
     let apk_path = bundled_apk_path(&app)
         .ok_or("Bundled APK not found (dev build?). Install the tablet shell manually via adb.")?;
-    let apk = apk_path.to_string_lossy();
-    adb::install_apk(&serial, &apk)
-        .map(|_| format!("Installed {WEYLUS_PACKAGE} on {serial}"))
-        .map_err(|e| format!("adb install failed: {e}"))
+    blocking(move || {
+        adb::install_apk(&serial, &apk_path.to_string_lossy())
+            .map(|_| format!("Installed {WEYLUS_PACKAGE} on {serial}"))
+            .map_err(|e| format!("adb install failed: {e}"))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn uninstall_apk(serial: String) -> Result<String, String> {
-    adb::uninstall_apk(&serial, WEYLUS_PACKAGE)
-        .map(|_| format!("Uninstalled {WEYLUS_PACKAGE} from {serial}"))
+pub async fn uninstall_apk(serial: String) -> Result<String, String> {
+    blocking(move || {
+        adb::uninstall_apk(&serial, WEYLUS_PACKAGE)
+            .map(|_| format!("Uninstalled {WEYLUS_PACKAGE} from {serial}"))
+    })
+    .await
 }
 
 // ── Virtual-display driver install / uninstall (Windows, pnputil) ───────────────
@@ -473,7 +520,7 @@ mod driver_setup {
     use std::os::windows::process::CommandExt;
     use std::path::Path;
     use std::time::{Duration, Instant};
-    use weylus::virtual_display::elevate;
+    use weylus::virtual_display::elevate::{self, ps_quote};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const HARDWARE_ID: &str = r"Root\MttVDD";
@@ -636,20 +683,6 @@ public static class WeylusMttDevice {
                 })
             })
             .collect()
-    }
-
-    /// Quotes a PowerShell literal. PowerShell also treats the curly quotes as delimiters.
-    fn ps_quote(value: &str) -> String {
-        let mut out = String::with_capacity(value.len() + 2);
-        out.push('\'');
-        for c in value.chars() {
-            if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
-                out.push(c);
-            }
-            out.push(c);
-        }
-        out.push('\'');
-        out
     }
 
     fn ps_codes(codes: &[i32]) -> String {

@@ -26,6 +26,9 @@ pub struct WindowsInput {
     saved_cursor_pos: Option<POINT>,
     last_pc_cursor_pos: Option<POINT>,
     restore_cursor: bool,
+    /// Keys (`(vk, extended)`) and mouse buttons (`(up flag, data)`) sent down but not up yet.
+    held_keys: Vec<(u16, bool)>,
+    held_buttons: Vec<(DWORD, DWORD)>,
 }
 
 // Safety: The raw pointer handles are Windows kernel device handles managed by user32.
@@ -47,6 +50,8 @@ impl WindowsInput {
                 saved_cursor_pos: None,
                 last_pc_cursor_pos: None,
                 restore_cursor: true,
+                held_keys: Vec::new(),
+                held_buttons: Vec::new(),
             }
         }
     }
@@ -120,7 +125,18 @@ impl WindowsInput {
     }
 
     // ponytail: One-liner helper to send mouse input via Win32 SendInput
-    unsafe fn send_mouse_input(flags: DWORD, data: DWORD, dx: i32, dy: i32) {
+    unsafe fn send_mouse_input(&mut self, flags: DWORD, data: DWORD, dx: i32, dy: i32) {
+        let up_flag = match flags {
+            MOUSEEVENTF_LEFTDOWN => MOUSEEVENTF_LEFTUP,
+            MOUSEEVENTF_RIGHTDOWN => MOUSEEVENTF_RIGHTUP,
+            MOUSEEVENTF_MIDDLEDOWN => MOUSEEVENTF_MIDDLEUP,
+            MOUSEEVENTF_XDOWN => MOUSEEVENTF_XUP,
+            _ => 0,
+        };
+        self.held_buttons.retain(|held| *held != (flags, data));
+        if up_flag != 0 && !self.held_buttons.contains(&(up_flag, data)) {
+            self.held_buttons.push((up_flag, data));
+        }
         let mut input: INPUT = std::mem::zeroed();
         input.type_ = INPUT_MOUSE;
         *input.u.mi_mut() = MOUSEINPUT {
@@ -180,6 +196,13 @@ impl WindowsInput {
 impl Drop for WindowsInput {
     fn drop(&mut self) {
         unsafe {
+            // A client that vanished mid-press never sends the release.
+            for (vk, extended) in std::mem::take(&mut self.held_keys) {
+                Self::send_vk(vk, extended, true);
+            }
+            for (up_flag, data) in std::mem::take(&mut self.held_buttons) {
+                self.send_mouse_input(up_flag, data, 0, 0);
+            }
             if let Ok(Geometry::VirtualScreen(_, _, w, h, l, t)) = self.capturable.geometry() {
                 self.maybe_restore_cursor(l, t, w, h);
             }
@@ -199,10 +222,10 @@ impl InputDevice for WindowsInput {
             if event.dy != 0 {
                 // In Win32, WHEEL_DELTA is 120; positive is scroll up/forward.
                 // Web DOM deltaY > 0 is scrolling down, so invert.
-                Self::send_mouse_input(MOUSEEVENTF_WHEEL, (-event.dy) as DWORD, 0, 0);
+                self.send_mouse_input(MOUSEEVENTF_WHEEL, (-event.dy) as DWORD, 0, 0);
             }
             if event.dx != 0 {
-                Self::send_mouse_input(MOUSEEVENTF_HWHEEL, event.dx as DWORD, 0, 0);
+                self.send_mouse_input(MOUSEEVENTF_HWHEEL, event.dx as DWORD, 0, 0);
             }
         }
     }
@@ -338,12 +361,12 @@ impl InputDevice for WindowsInput {
                                 || event.buttons.contains(Button::PRIMARY)
                                 || event.buttons == Button::NONE
                             {
-                                Self::send_mouse_input(MOUSEEVENTF_LEFTDOWN, 0, 0, 0);
+                                self.send_mouse_input(MOUSEEVENTF_LEFTDOWN, 0, 0, 0);
                             }
                             if event.button.contains(Button::SECONDARY)
                                 || event.buttons.contains(Button::SECONDARY)
                             {
-                                Self::send_mouse_input(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0);
+                                self.send_mouse_input(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0);
                             }
                         }
                         PointerEventType::MOVE => {
@@ -351,14 +374,14 @@ impl InputDevice for WindowsInput {
                         }
                         PointerEventType::OVER | PointerEventType::ENTER => {}
                         PointerEventType::UP => {
-                            Self::send_mouse_input(MOUSEEVENTF_LEFTUP, 0, 0, 0);
-                            Self::send_mouse_input(MOUSEEVENTF_RIGHTUP, 0, 0, 0);
+                            self.send_mouse_input(MOUSEEVENTF_LEFTUP, 0, 0, 0);
+                            self.send_mouse_input(MOUSEEVENTF_RIGHTUP, 0, 0, 0);
                         }
                         PointerEventType::CANCEL
                         | PointerEventType::LEAVE
                         | PointerEventType::OUT => {
-                            Self::send_mouse_input(MOUSEEVENTF_LEFTUP, 0, 0, 0);
-                            Self::send_mouse_input(MOUSEEVENTF_RIGHTUP, 0, 0, 0);
+                            self.send_mouse_input(MOUSEEVENTF_LEFTUP, 0, 0, 0);
+                            self.send_mouse_input(MOUSEEVENTF_RIGHTUP, 0, 0, 0);
                         }
                     }
                 }
@@ -462,20 +485,20 @@ impl InputDevice for WindowsInput {
                     match event.event_type {
                         PointerEventType::DOWN => {
                             SetCursorPos(screen_x, screen_y);
-                            Self::send_mouse_input(MOUSEEVENTF_LEFTDOWN, 0, 0, 0);
+                            self.send_mouse_input(MOUSEEVENTF_LEFTDOWN, 0, 0, 0);
                         }
                         PointerEventType::MOVE => {
                             SetCursorPos(screen_x, screen_y);
                         }
                         PointerEventType::OVER | PointerEventType::ENTER => {}
                         PointerEventType::UP => {
-                            Self::send_mouse_input(MOUSEEVENTF_LEFTUP, 0, 0, 0);
+                            self.send_mouse_input(MOUSEEVENTF_LEFTUP, 0, 0, 0);
                             self.maybe_restore_cursor(left, top, width, height);
                         }
                         PointerEventType::CANCEL
                         | PointerEventType::LEAVE
                         | PointerEventType::OUT => {
-                            Self::send_mouse_input(MOUSEEVENTF_LEFTUP, 0, 0, 0);
+                            self.send_mouse_input(MOUSEEVENTF_LEFTUP, 0, 0, 0);
                             self.maybe_restore_cursor(left, top, width, height);
                         }
                     }
@@ -492,27 +515,27 @@ impl InputDevice for WindowsInput {
                             if event.button.contains(Button::PRIMARY)
                                 || event.buttons.contains(Button::PRIMARY)
                             {
-                                Self::send_mouse_input(MOUSEEVENTF_LEFTDOWN, 0, 0, 0);
+                                self.send_mouse_input(MOUSEEVENTF_LEFTDOWN, 0, 0, 0);
                             }
                             if event.button.contains(Button::SECONDARY)
                                 || event.buttons.contains(Button::SECONDARY)
                             {
-                                Self::send_mouse_input(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0);
+                                self.send_mouse_input(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0);
                             }
                             if event.button.contains(Button::AUXILARY)
                                 || event.buttons.contains(Button::AUXILARY)
                             {
-                                Self::send_mouse_input(MOUSEEVENTF_MIDDLEDOWN, 0, 0, 0);
+                                self.send_mouse_input(MOUSEEVENTF_MIDDLEDOWN, 0, 0, 0);
                             }
                             if event.button.contains(Button::FOURTH)
                                 || event.buttons.contains(Button::FOURTH)
                             {
-                                Self::send_mouse_input(MOUSEEVENTF_XDOWN, XBUTTON1 as DWORD, 0, 0);
+                                self.send_mouse_input(MOUSEEVENTF_XDOWN, XBUTTON1 as DWORD, 0, 0);
                             }
                             if event.button.contains(Button::FIFTH)
                                 || event.buttons.contains(Button::FIFTH)
                             {
-                                Self::send_mouse_input(MOUSEEVENTF_XDOWN, XBUTTON2 as DWORD, 0, 0);
+                                self.send_mouse_input(MOUSEEVENTF_XDOWN, XBUTTON2 as DWORD, 0, 0);
                             }
                         }
                         PointerEventType::MOVE => {
@@ -521,28 +544,28 @@ impl InputDevice for WindowsInput {
                         PointerEventType::OVER | PointerEventType::ENTER => {}
                         PointerEventType::UP => {
                             if event.button.contains(Button::PRIMARY) {
-                                Self::send_mouse_input(MOUSEEVENTF_LEFTUP, 0, 0, 0);
+                                self.send_mouse_input(MOUSEEVENTF_LEFTUP, 0, 0, 0);
                             }
                             if event.button.contains(Button::SECONDARY) {
-                                Self::send_mouse_input(MOUSEEVENTF_RIGHTUP, 0, 0, 0);
+                                self.send_mouse_input(MOUSEEVENTF_RIGHTUP, 0, 0, 0);
                             }
                             if event.button.contains(Button::AUXILARY) {
-                                Self::send_mouse_input(MOUSEEVENTF_MIDDLEUP, 0, 0, 0);
+                                self.send_mouse_input(MOUSEEVENTF_MIDDLEUP, 0, 0, 0);
                             }
                             if event.button.contains(Button::FOURTH) {
-                                Self::send_mouse_input(MOUSEEVENTF_XUP, XBUTTON1 as DWORD, 0, 0);
+                                self.send_mouse_input(MOUSEEVENTF_XUP, XBUTTON1 as DWORD, 0, 0);
                             }
                             if event.button.contains(Button::FIFTH) {
-                                Self::send_mouse_input(MOUSEEVENTF_XUP, XBUTTON2 as DWORD, 0, 0);
+                                self.send_mouse_input(MOUSEEVENTF_XUP, XBUTTON2 as DWORD, 0, 0);
                             }
                             self.maybe_restore_cursor(left, top, width, height);
                         }
                         PointerEventType::CANCEL
                         | PointerEventType::LEAVE
                         | PointerEventType::OUT => {
-                            Self::send_mouse_input(MOUSEEVENTF_LEFTUP, 0, 0, 0);
-                            Self::send_mouse_input(MOUSEEVENTF_RIGHTUP, 0, 0, 0);
-                            Self::send_mouse_input(MOUSEEVENTF_MIDDLEUP, 0, 0, 0);
+                            self.send_mouse_input(MOUSEEVENTF_LEFTUP, 0, 0, 0);
+                            self.send_mouse_input(MOUSEEVENTF_RIGHTUP, 0, 0, 0);
+                            self.send_mouse_input(MOUSEEVENTF_MIDDLEUP, 0, 0, 0);
                             self.maybe_restore_cursor(left, top, width, height);
                         }
                     }
@@ -560,6 +583,10 @@ impl InputDevice for WindowsInput {
 
         unsafe {
             if let Some((vk, extended)) = map_dom_code_to_vk(&event.code) {
+                self.held_keys.retain(|held| *held != (vk, extended));
+                if !is_up {
+                    self.held_keys.push((vk, extended));
+                }
                 Self::send_vk(vk, extended, is_up);
             } else {
                 // Fallback: Send characters directly via Unicode ScanCode

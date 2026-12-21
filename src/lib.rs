@@ -17,6 +17,7 @@ extern crate bitflags;
 pub mod capturable;
 pub mod config;
 pub mod input;
+#[cfg(target_os = "linux")]
 pub mod input_area;
 pub mod log;
 #[cfg(feature = "instrumentation")]

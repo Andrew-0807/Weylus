@@ -26,9 +26,9 @@ one of these was consciously deferred, not overlooked.
 3. **Native Android client is a FALLBACK, not a plan.** Build it **only if** the WebView fails the
    measured pass criteria (below), and only for the **specific** failing metric. Do not start a
    native rewrite on a hunch. The trigger is a number, not a feeling.
-4. **Security / access-code behavior in the zero-touch world is undecided.** Over USB loopback the
-   risk is low; over LAN (friend's network) it still matters. Not yet designed — ask before
-   assuming auth is on, off, or automatic.
+4. **Access code over USB is automatic; over LAN it is still open.** When a code is set, the PC puts it
+   in the URL it opens on a USB-authorized tablet. Whether LAN should require a code by default is
+   undecided — ask before assuming auth is on or off.
 5. **Pure-LAN-never-USB onboarding** has no auto-install path (APK is auto-pushed over USB). Such a
    user needs a manual APK download link. Rare; don't build a whole flow for it without asking.
 6. **virtual-display-rs IPC wire format may drift.** `idd_ipc.rs` currently hand-encodes the JSON.
@@ -81,7 +81,7 @@ A Profile is **composable**, not a fixed role. Three orthogonal axes:
 |---|---|---|
 | **source** | `primary` \| `virtual` \| `virtual-sole` | mirror an existing monitor · extend onto a virtual monitor · virtual monitor is the box's *only* output (headless) |
 | **input** | `none` \| `pointer` \| `stylus` | inject nothing · touch/mouse · pressure+tilt stylus |
-| **video** | `{width, height, fps, letterbox}` | e.g. `2560×1440 @ 90, letterbox on` |
+| **video** | `{width, height, fps}` | e.g. `2560×1440 @ 90` |
 
 **"Drawing" and "Second Display" are just presets over these axes** — do not hard-code them as
 the model:

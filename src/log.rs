@@ -1,5 +1,6 @@
 use std::io::Write;
-use std::sync::mpsc;
+use std::path::Path;
+use std::sync::{mpsc, Mutex};
 use tracing_subscriber::layer::SubscriberExt;
 
 struct GuiTracingWriter {
@@ -85,6 +86,21 @@ impl Write for SafeStderr {
         let _ = std::io::stderr().flush();
         Ok(())
     }
+}
+
+/// Logs to `weylus.log` in `dir`, for the desktop app, which has no console. The previous run's
+/// log is kept as `weylus.old.log`.
+pub fn setup_file_logging(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join("weylus.log");
+    let _ = std::fs::rename(&path, dir.join("weylus.old.log"));
+    let logger = tracing_subscriber::fmt()
+        .with_max_level(get_log_level())
+        .with_ansi(false)
+        .with_writer(Mutex::new(std::fs::File::create(path)?))
+        .finish();
+    tracing::subscriber::set_global_default(logger).expect("Failed to setup logger!");
+    Ok(())
 }
 
 pub fn setup_logging(sender: mpsc::SyncSender<String>) {

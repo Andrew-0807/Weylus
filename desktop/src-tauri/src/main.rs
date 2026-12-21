@@ -31,10 +31,13 @@ fn handle_tray_menu_event(app: &tauri::AppHandle, id: &str) {
     match id {
         "open" => show_panel(app),
         "start" => {
-            let running = commands::start_server(app.state::<SharedState>())
-                .map(|s| s.running)
-                .unwrap_or(false);
+            let result = commands::start_server(app.state::<SharedState>());
+            let running = result.as_ref().is_ok_and(|s| s.running);
             let _ = app.emit("server-status-changed", running);
+            if let Err(e) = result {
+                let _ = app.emit("server-error", e);
+                show_panel(app);
+            }
         }
         "stop" => {
             let running = commands::stop_server(app.state::<SharedState>()).running;
@@ -51,7 +54,10 @@ fn handle_tray_menu_event(app: &tauri::AppHandle, id: &str) {
 fn main() {
     std::panic::set_hook(Box::new(|info| {
         let msg = format!("Weylus desktop panic: {}\n", info);
-        let _ = std::fs::write("weylus-desktop-panic.log", &msg);
+        let path = weylus::config::config_dir()
+            .unwrap_or_default()
+            .join("weylus-desktop-panic.log");
+        let _ = std::fs::write(path, &msg);
         eprintln!("{}", msg);
     }));
 
@@ -104,6 +110,13 @@ fn main() {
             commands::list_monitors,
         ])
         .setup(|app| {
+            // Here, not in main: a second launch exits before setup and must not rotate the log.
+            if let Some(dir) = weylus::config::config_dir() {
+                if let Err(e) = weylus::log::setup_file_logging(&dir) {
+                    eprintln!("Failed to open the log file: {e}");
+                }
+            }
+
             let handle = app.handle().clone();
             app.state::<SharedState>().set_app(handle.clone());
 
@@ -170,13 +183,19 @@ fn main() {
             // snapshot to the panel (no polling, no Refresh), plus a distinct
             // `new-device` event for first-contact so the UI raises the prompt.
             let web_port = app.state::<SharedState>().web_port_atomic();
+            let access_code = app.state::<SharedState>().access_code.clone();
             // Resolve the bundled APK so zero-touch auto-install works in bundled
             // builds; stays None in dev (resource absent). Same resolver as the
             // install_apk command.
             let apk_path =
                 commands::bundled_apk_path(app.handle()).map(|p| p.to_string_lossy().into_owned());
-            let watcher =
-                DeviceWatcher::start(WatcherConfig { web_port, apk_path }, move |event| {
+            let watcher = DeviceWatcher::start(
+                WatcherConfig {
+                    web_port,
+                    access_code,
+                    apk_path,
+                },
+                move |event| {
                     // Refresh the whole snapshot on any transition — cheap, and
                     // keeps the UI's device list authoritative (the snapshot carries each
                     // device's state, so `Unusable`/unauthorized devices show up here too).
@@ -190,7 +209,8 @@ fn main() {
                         }
                         _ => {}
                     }
-                });
+                },
+            );
             // Keep the watcher alive for the app's lifetime (drop = stop).
             app.manage(watcher);
 

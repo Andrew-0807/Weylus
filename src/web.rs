@@ -4,12 +4,12 @@ use handlebars::Handlebars;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
+use hyper::header::{HeaderMap, HOST, ORIGIN};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde::Serialize;
-use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -104,6 +104,50 @@ async fn response_from_path_or_default(
     }
 }
 
+/// Whether the request's query carries the access code, or none is set.
+fn is_authorized(access_code: Option<&str>, query: Option<&str>) -> bool {
+    let Some(access_code) = access_code else {
+        return true;
+    };
+    url::form_urlencoded::parse(query.unwrap_or_default().as_bytes())
+        .any(|(key, value)| key == "access_code" && value == access_code)
+}
+
+/// Browsers let any website open a websocket to this server, so only pages it served itself may.
+/// Native clients send no `Origin` and are allowed.
+fn origin_allowed(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(ORIGIN) else {
+        return true;
+    };
+    let origin_host = origin.to_str().ok().and_then(|o| o.split_once("://"));
+    let host = headers.get(HOST).and_then(|h| h.to_str().ok());
+    matches!((origin_host, host), (Some((_, o)), Some(h)) if o.eq_ignore_ascii_case(h))
+}
+
+/// Counts one client while it lives. Shutdown waits for the count to reach zero, so it must also
+/// go down when the client's thread panics.
+struct ConnectedClient {
+    num_clients: Arc<AtomicUsize>,
+    notify_disconnect: Arc<tokio::sync::Notify>,
+}
+
+impl ConnectedClient {
+    fn new(num_clients: Arc<AtomicUsize>, notify_disconnect: Arc<tokio::sync::Notify>) -> Self {
+        num_clients.fetch_add(1, Ordering::Relaxed);
+        Self {
+            num_clients,
+            notify_disconnect,
+        }
+    }
+}
+
+impl Drop for ConnectedClient {
+    fn drop(&mut self) {
+        self.num_clients.fetch_sub(1, Ordering::Relaxed);
+        self.notify_disconnect.notify_waiters();
+    }
+}
+
 async fn serve(
     addr: SocketAddr,
     mut req: Request<Incoming>,
@@ -114,25 +158,7 @@ async fn serve(
     notify_disconnect: Arc<tokio::sync::Notify>,
 ) -> Result<Response<BoxBody<Bytes, Infallible>>, hyper::Error> {
     debug!("Got request: {:?}", req);
-    let mut authed = false;
-    if let Some(access_code) = &context.web_config.access_code {
-        if req.method() == Method::GET && (req.uri().path() == "/" || req.uri().path() == "/ws") {
-            use url::form_urlencoded;
-            if let Some(query) = req.uri().query() {
-                let params = form_urlencoded::parse(query.as_bytes())
-                    .into_owned()
-                    .collect::<HashMap<String, String>>();
-                if let Some(code) = params.get("access_code") {
-                    if code == access_code {
-                        authed = true;
-                        debug!(address = ?addr, "Web-Client authenticated.");
-                    }
-                }
-            }
-        }
-    } else {
-        authed = true;
-    }
+    let authed = is_authorized(context.web_config.access_code.as_deref(), req.uri().query());
     if req.method() != Method::GET {
         return Ok(response_not_found().map(|r| r.boxed()));
     }
@@ -178,6 +204,13 @@ async fn serve(
             }
         }
         "/ws" => {
+            if !origin_allowed(req.headers()) {
+                warn!(address = ?addr, "Refused a websocket opened by another website.");
+                return Ok(Response::builder()
+                    .status(StatusCode::FORBIDDEN)
+                    .body("forbidden".to_string().boxed())
+                    .unwrap());
+            }
             if !authed {
                 return Ok(Response::builder()
                     .status(StatusCode::UNAUTHORIZED)
@@ -186,7 +219,7 @@ async fn serve(
             }
 
             let (response, fut) = upgrade::upgrade(&mut req).unwrap();
-            num_clients.fetch_add(1, Ordering::Relaxed);
+            let connected = ConnectedClient::new(num_clients, notify_disconnect);
 
             let mut config = context.weylus_client_config.clone();
             config.local_peer = addr.ip().to_canonical().is_loopback();
@@ -197,6 +230,7 @@ async fn serve(
                         let (sender, receiver) =
                             weylus_websocket_channel(ws, semaphore_websocket_shutdown);
                         std::thread::spawn(move || {
+                            let _connected = connected;
                             let client = WeylusClientHandler::new(
                                 sender,
                                 receiver,
@@ -219,14 +253,10 @@ async fn serve(
                                 config,
                             );
                             client.run();
-                            num_clients.fetch_sub(1, Ordering::Relaxed);
-                            notify_disconnect.notify_waiters();
                         });
                     }
                     Err(err) => {
-                        eprintln!("Error in websocket connection: {}", err);
-                        num_clients.fetch_sub(1, Ordering::Relaxed);
-                        notify_disconnect.notify_waiters();
+                        warn!("Error in websocket connection: {err}");
                     }
                 }
             });
@@ -419,5 +449,53 @@ async fn run_server(
                 semaphore_websocket_shutdown.add_permits(num_clients.load(Ordering::Relaxed));
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn access_code_must_match_when_set() {
+        assert!(is_authorized(None, None));
+        assert!(is_authorized(
+            Some("a b&c"),
+            Some("w=1&access_code=a+b%26c")
+        ));
+        assert!(!is_authorized(Some("secret"), Some("access_code=wrong")));
+        assert!(!is_authorized(Some("secret"), Some("access_code=")));
+        assert!(!is_authorized(Some("secret"), Some("w=1")));
+        assert!(!is_authorized(Some("secret"), None));
+    }
+
+    #[test]
+    fn only_our_own_page_may_open_a_websocket() {
+        let allowed = |origin: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            headers.insert(HOST, "192.168.0.2:1701".parse().unwrap());
+            if let Some(origin) = origin {
+                headers.insert(ORIGIN, origin.parse().unwrap());
+            }
+            origin_allowed(&headers)
+        };
+        assert!(allowed(None), "native client");
+        assert!(allowed(Some("http://192.168.0.2:1701")));
+        assert!(!allowed(Some("https://evil.example")));
+        assert!(!allowed(Some("http://192.168.0.2:8080")));
+        assert!(!allowed(Some("null")));
+    }
+
+    #[test]
+    fn a_panicking_client_is_no_longer_counted() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let connected = ConnectedClient::new(count.clone(), Arc::default());
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        let client = std::thread::spawn(move || {
+            let _connected = connected;
+            panic!("expected by this test");
+        });
+        assert!(client.join().is_err());
+        assert_eq!(count.load(Ordering::Relaxed), 0);
     }
 }

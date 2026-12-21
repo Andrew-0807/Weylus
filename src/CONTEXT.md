@@ -9,7 +9,7 @@
 - `websocket.rs` — per-client `WeylusClientHandler`; owns the video encode thread and `InputDevice`, dispatches `MessageInbound`, streams fMP4 fragments back.
 - `protocol.rs` — serde types for the WS wire protocol: `MessageInbound`/`MessageOutbound`, pointer/wheel/keyboard events, `ClientConfiguration`, `Ping`/`Pong` RTT probes. Must stay in sync with `ts/lib.ts`.
 - `video/` — native encode pipeline (no C, no FFmpeg): `mod.rs` = `VideoEncoder` facade + `PixelProvider`/`EncoderOptions`; `csc.rs` = D3D11 video-processor BGRA→NV12 + scale; `mft.rs` = Media Foundation hardware H.264/HEVC encoder; `mux.rs` = fragmented-MP4 writer (shared). Linux: `linux.rs` is mux-only, because the portal recorder's GStreamer pipeline already encoded on the GPU.
-- `input_area.rs` — FLTK stylus-calibration overlay; `get_input_area(...)`. Borderless drag-to-map window triggered by the tablet over WS (`ChooseCustomInputAreas`), owns its own FLTK app/loop. (The old FLTK control panel was removed — replaced by the Tauri+Solid app in `desktop/`.)
+- `input_area.rs` — (Linux only) FLTK stylus-calibration overlay; `get_input_area(...)`. Borderless drag-to-map window triggered by the tablet over WS (`ChooseCustomInputAreas`), owns its own FLTK app/loop. (The old FLTK control panel was removed — replaced by the Tauri+Solid app in `desktop/`.)
 - `config.rs` — clap `Config` (CLI args + serde persisted config); `get_config`/`write_config`. Platform-gated encoder flags.
 - `profile.rs` — composable per-device `Profile` (BUILD-SPEC D6): orthogonal `Source`x`Input`x`VideoConfig` axes, `drawing()`/`second_display()`/`mini_pc()` presets, `ProfileStore` persists JSON per adb serial under `<config>/weylus/profiles/`.
 - `log.rs` — tracing setup; bridges logs to the GUI via mpsc.
@@ -28,4 +28,4 @@ O3 removed the C/FFmpeg layer entirely: encoding, colour conversion and MP4 muxi
 
 ## How it's built
 - `build.rs` only compiles `ts/lib.ts` → `www/static/lib.js` (invokes `tsc.cmd`/`npx.cmd` directly, never Bash). No C is compiled and no native libraries are linked by hand; the `windows` crate supplies the Direct3D11/Media Foundation bindings.
-- Verify with `cargo check`, `cargo fmt --all -- --check`, `cargo test --bin weylus` (per /AGENTS.md). Web client: `ts/lib.ts` → `www/static/lib.js` via `tsc`.
+- Verify with `cargo check`, `cargo fmt --all -- --check`, `cargo test --lib` (per /AGENTS.md). Web client: `ts/lib.ts` → `www/static/lib.js` via `tsc`.

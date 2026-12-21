@@ -42,7 +42,7 @@ Product intention / where this is all heading: **`/BUILD-SPEC.md`** (authoritati
 ## 2. Important Repository Context & Workflow Directives
 
 - ⚠️ **Fork Notice:** This workspace is an independent fork of Weylus. `origin` is the owner's own repo (`Andrew-0807/Weylus`); there is no upstream to send changes to.
-- 🛠️ **Verify before pushing:** Always run `cargo check`, `cargo fmt --all -- --check`, and `cargo test --bin weylus` locally. Push to `origin` only when the owner asks; never push to `master` directly or run release operations.
+- 🛠️ **Verify before pushing:** Always run `cargo check`, `cargo fmt --all -- --check`, and `cargo test --lib` locally. Push to `origin` only when the owner asks; never push to `master` directly or run release operations.
 - 🎨 **Web Assets:** Web client source is in `ts/lib.ts` (compiled to `www/static/lib.js` via `tsc`), `www/templates/index.html`, and `www/static/style.css`.
 
 

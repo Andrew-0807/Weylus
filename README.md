@@ -18,7 +18,7 @@ picture quality and a steady frame rate.
 - USB connection through an `adb reverse` tunnel, or Wi-Fi over the LAN.
 - Per-device profiles, stored on the PC and keyed by adb serial. A profile combines three
   independent settings: source (mirror a monitor or use a virtual one), input (none, pointer or
-  stylus) and video (resolution, frame rate, letterbox). "Drawing" and "Second Display" are
+  stylus) and video (resolution, frame rate). "Drawing" and "Second Display" are
   presets built from them.
 - A desktop control panel (Tauri + SolidJS) that lives in the tray, detects devices as they are
   plugged in, and launches the Android app.

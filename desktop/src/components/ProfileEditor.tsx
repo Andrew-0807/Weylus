@@ -16,7 +16,7 @@ import {
   listMonitors,
   getPanelSize,
 } from "../api";
-import { Well, Row, Button, Toggle } from "./ui";
+import { Well, Row, Button } from "./ui";
 
 const SOURCES: { v: Source; label: string }[] = [
   { v: "primary", label: "Mirror monitor" },
@@ -251,13 +251,6 @@ export function ProfileEditor(props: { device: DeviceInfo }) {
           class="tnum w-16 rounded-small bg-well px-2 py-1 text-right text-sm text-fg"
           value={profile().video.fps}
           onInput={(e) => patchVideo({ fps: +e.currentTarget.value })}
-        />
-      </Row>
-
-      <Row label="Preserve aspect ratio" sub="letterbox to prevent distortion">
-        <Toggle
-          checked={profile().video.letterbox}
-          onChange={(v) => patchVideo({ letterbox: v })}
         />
       </Row>
 

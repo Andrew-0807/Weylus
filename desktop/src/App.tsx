@@ -13,7 +13,7 @@ import {
   openDeviceApp,
   onDeviceChanged,
   onServerStatusChanged,
-  defaultVideo,
+  onServerError,
 } from "./api";
 import { Sheet, Well, Row, Button, StatusPill } from "./components/ui";
 import { ProfileEditor } from "./components/ProfileEditor";
@@ -29,11 +29,7 @@ export default function App() {
   const [devices, setDevices] = createSignal<DeviceInfo[]>([]);
   const [selected, setSelected] = createSignal<string | null>(null);
   const [code, setCode] = createSignal("");
-  const [quality, setQ] = createSignal<QualitySettings>({
-    usb_link: false,
-    adaptive: true,
-    ...defaultVideo(),
-  });
+  const [quality, setQ] = createSignal<QualitySettings>({ usb_link: false });
   const [vd, setVd] = createSignal(false);
   const [vdMsg, setVdMsg] = createSignal("");
   const [settingsOpen, setSettingsOpen] = createSignal(false);
@@ -55,9 +51,11 @@ export default function App() {
     // A device plugged in before the panel subscribed emits no change event.
     applyDevices(await listDevices());
     const unlistenSrv = await onServerStatusChanged(async () => setStatus(await getStatus()));
+    const unlistenErr = await onServerError(setServerError);
     onCleanup(() => {
       unlistenDev();
       unlistenSrv();
+      unlistenErr();
     });
   });
 
@@ -96,7 +94,7 @@ export default function App() {
   const patchQuality = (p: Partial<QualitySettings>) => {
     const next = { ...quality(), ...p };
     setQ(next);
-    setQuality(next);
+    setQuality(next).catch((e) => setServerError(String(e)));
   };
 
   const current = () => devices().find((d) => d.serial === selected());

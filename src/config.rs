@@ -1,9 +1,12 @@
+use std::fs;
+use std::io::Write;
 use std::net::IpAddr;
-use std::{fs, path::PathBuf};
+use std::path::{Path, PathBuf};
 
-use clap::Parser;
+use clap::parser::ValueSource;
+use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser};
 use serde::{Deserialize, Serialize};
-use tracing::{debug, warn};
+use tracing::warn;
 
 #[derive(Serialize, Deserialize, Parser, Debug, Clone)]
 #[command(version, about, long_about = None)]
@@ -89,28 +92,6 @@ pub struct Config {
     #[serde(skip)]
     pub completions: Option<clap_complete::Shell>,
 
-    /// Show the "Connect via USB" panel section (Android over adb).
-    /// Shown by default now that it is functional; pass `--show-usb-section false`
-    /// to hide it (e.g. if adb is not installed and the section is just clutter).
-    #[arg(
-        long,
-        action = clap::ArgAction::Set,
-        default_value_t = true,
-        help = "Show the USB (adb) connection section in the GUI."
-    )]
-    #[serde(default = "default_true")]
-    pub show_usb_section: bool,
-
-    /// Show the virtual-display toggle section (experimental virtual monitor support).
-    #[arg(
-        long,
-        action = clap::ArgAction::Set,
-        default_value_t = true,
-        help = "Show the virtual display section in the GUI."
-    )]
-    #[serde(default = "default_true")]
-    pub show_virtual_display_section: bool,
-
     /// In `--no-gui` mode, create the Weylus virtual display on startup and remove it on
     /// shutdown (Ctrl-C). The GUI already has Enable/Disable buttons for this; the flag
     /// gives the headless path the same control so a virtual second monitor can be tested
@@ -132,55 +113,59 @@ fn default_true() -> bool {
     true
 }
 
-pub fn read_config() -> Option<Config> {
-    if let Some(mut config_path) = dirs::config_dir() {
-        config_path.push("weylus");
-        config_path.push("weylus.toml");
-        match fs::read_to_string(&config_path) {
-            Ok(s) => match toml::from_str(&s) {
-                Ok(c) => Some(c),
-                Err(e) => {
-                    warn!("Failed to read configuration file: {}", e);
-                    None
-                }
-            },
-            Err(err) => {
-                match err.kind() {
-                    std::io::ErrorKind::NotFound => {
-                        debug!("Failed to read configuration file: {}", err)
-                    }
-                    _ => warn!("Failed to read configuration file: {}", err),
-                }
-                None
-            }
-        }
-    } else {
-        None
+/// Weylus' own directory in the user's config dir.
+pub fn config_dir() -> Option<PathBuf> {
+    Some(dirs::config_dir()?.join("weylus"))
+}
+
+/// The saved config, or `None` when there is none yet. An unreadable file is an error: silently
+/// using the defaults instead would drop the access code and open the server to the network.
+pub fn read_config() -> Result<Option<Config>, String> {
+    config_dir().map_or(Ok(None), |dir| read_config_from(&dir))
+}
+
+fn read_config_from(dir: &Path) -> Result<Option<Config>, String> {
+    let path = dir.join("weylus.toml");
+    match fs::read_to_string(&path) {
+        Ok(s) => toml::from_str(&s)
+            .map(Some)
+            .map_err(|err| format!("Failed to read settings from {}: {err}", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!(
+            "Failed to read settings from {}: {err}",
+            path.display()
+        )),
     }
 }
 
 pub fn write_config(conf: &Config) {
-    match dirs::config_dir() {
-        Some(mut config_path) => {
-            config_path.push("weylus");
-            if !config_path.exists() {
-                if let Err(err) = fs::create_dir_all(&config_path) {
-                    warn!("Failed create directory for configuration: {}", err);
-                    return;
-                }
-            }
-            config_path.push("weylus.toml");
-            if let Err(err) = fs::write(
-                config_path,
-                &toml::to_string_pretty(&conf).expect("Failed to encode config to toml."),
-            ) {
-                warn!("Failed to write configuration file: {}", err);
+    match config_dir() {
+        Some(dir) => {
+            if let Err(err) = write_config_to(&dir, conf) {
+                warn!("Failed to write configuration file: {err}");
             }
         }
-        None => {
-            warn!("Failed to find configuration directory!");
-        }
+        None => warn!("Failed to find configuration directory!"),
     }
+}
+
+fn write_config_to(dir: &Path, conf: &Config) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let path = dir.join("weylus.toml");
+    if read_config_from(dir).is_err() {
+        // Keep the damaged file, its settings may be recoverable by hand.
+        fs::rename(&path, dir.join("weylus.toml.bad"))?;
+    }
+    // Write beside the file and swap it in, so a crash cannot leave half a config.
+    let tmp = dir.join("weylus.toml.tmp");
+    let mut file = fs::File::create(&tmp)?;
+    file.write_all(
+        toml::to_string_pretty(conf)
+            .expect("Failed to encode config to toml.")
+            .as_bytes(),
+    )?;
+    file.sync_all()?;
+    fs::rename(tmp, path)
 }
 
 /// A `Config` with all-default values (as if invoked with no CLI args). Handy
@@ -189,22 +174,48 @@ pub fn default_config() -> Config {
     Config::parse_from(["weylus"])
 }
 
-pub fn get_config() -> Config {
-    let args = std::env::args();
-    if let Some(mut config) = read_config() {
-        if args.len() > 1 {
-            config.update_from(args);
-        }
-        config
-    } else {
-        Config::parse()
+pub fn get_config() -> Result<Config, String> {
+    let matches = Config::command().get_matches();
+    let args = Config::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
+    Ok(match read_config()? {
+        Some(saved) => merge(saved, args, &matches),
+        None => args,
+    })
+}
+
+/// `args` with every saved setting the user did not type. clap fills untyped flags with their
+/// defaults, which must not override what was saved.
+fn merge(saved: Config, mut args: Config, matches: &ArgMatches) -> Config {
+    macro_rules! keep_saved {
+        ($($(#[$cfg:meta])* $field:ident),* $(,)?) => {$(
+            $(#[$cfg])*
+            if matches.value_source(stringify!($field)) != Some(ValueSource::CommandLine) {
+                args.$field = saved.$field;
+            }
+        )*};
     }
+    keep_saved!(
+        access_code,
+        bind_address,
+        web_port,
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        try_nvenc,
+        #[cfg(target_os = "windows")]
+        try_mediafoundation,
+        auto_start,
+        no_gui,
+        usb_link,
+        #[cfg(target_os = "linux")]
+        wayland_support,
+        virtual_display,
+    );
+    args.start_minimized = saved.start_minimized;
+    args
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser;
 
     // The USB calibration knob (BUILD-SPEC D5): off by default (Wi-Fi tuning),
     // flipped on by `--usb-link`. This is the branch the encoder tuning keys off.
@@ -212,5 +223,78 @@ mod tests {
     fn usb_link_flag() {
         assert!(!Config::parse_from(["weylus"]).usb_link);
         assert!(Config::parse_from(["weylus", "--usb-link"]).usb_link);
+    }
+
+    /// A config whose every saved field differs from its default.
+    fn saved() -> Config {
+        let mut c = default_config();
+        c.access_code = Some("secret".into());
+        c.bind_address = "127.0.0.1".parse().unwrap();
+        c.web_port = 17993;
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            c.try_nvenc = false;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            c.try_mediafoundation = false;
+        }
+        c.auto_start = true;
+        c.start_minimized = true;
+        c.no_gui = true;
+        c.usb_link = true;
+        #[cfg(target_os = "linux")]
+        {
+            c.wayland_support = true;
+        }
+        c.virtual_display = Some("1920x1080@60".into());
+        c
+    }
+
+    fn merged(args: &[&str]) -> Config {
+        let matches = Config::command().get_matches_from(args);
+        let args = Config::from_arg_matches(&matches).unwrap();
+        merge(saved(), args, &matches)
+    }
+
+    fn encode(c: &Config) -> String {
+        toml::to_string(c).unwrap()
+    }
+
+    #[test]
+    fn flags_change_only_what_was_typed() {
+        let default = toml::Value::try_from(default_config()).unwrap();
+        for (key, value) in toml::Value::try_from(saved()).unwrap().as_table().unwrap() {
+            assert_ne!(default.get(key), Some(value), "saved() must change {key}");
+        }
+        // Catches a new setting that `merge` forgets.
+        assert_eq!(encode(&merged(&["weylus"])), encode(&saved()));
+
+        let c = merged(&["weylus", "--web-port", "1701"]);
+        assert_eq!(c.web_port, 1701, "typing the default value still counts");
+        assert_eq!(c.access_code.as_deref(), Some("secret"));
+        assert_eq!(c.bind_address, saved().bind_address);
+    }
+
+    #[test]
+    fn a_damaged_file_is_an_error_and_is_kept() {
+        let dir = std::env::temp_dir().join(format!("weylus_config_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(matches!(read_config_from(&dir), Ok(None)));
+
+        write_config_to(&dir, &saved()).unwrap();
+        let read = read_config_from(&dir).unwrap().unwrap();
+        assert_eq!(encode(&read), encode(&saved()));
+        assert!(!dir.join("weylus.toml.bad").exists());
+
+        let damaged = "access_code = \"secret\"\n";
+        fs::write(dir.join("weylus.toml"), damaged).unwrap();
+        assert!(read_config_from(&dir).is_err());
+        write_config_to(&dir, &saved()).unwrap();
+        assert!(read_config_from(&dir).is_ok());
+        let kept = fs::read_to_string(dir.join("weylus.toml.bad")).unwrap();
+        assert_eq!(kept, damaged);
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

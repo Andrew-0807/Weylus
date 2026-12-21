@@ -29,7 +29,10 @@ fn main() {
 
     log::setup_logging(sender);
 
-    let conf = get_config();
+    let conf = get_config().unwrap_or_else(|err| {
+        error!("{err}. Fix or delete the file, then start Weylus again.");
+        std::process::exit(1);
+    });
 
     if let Some(shell) = conf.completions {
         generate(

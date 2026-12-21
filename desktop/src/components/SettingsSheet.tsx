@@ -75,6 +75,7 @@ export function SettingsSheet(props: {
   const [startMin, setStartMin] = createSignal(false);
   const [port, setPort] = createSignal(1701);
   const [portError, setPortError] = createSignal<string | null>(null);
+  const [codeError, setCodeError] = createSignal<string | null>(null);
 
   const [driverMsg, setDriverMsg] = createSignal({ msg: "", ok: true });
   const [apkMsg, setApkMsg] = createSignal({ msg: "", ok: true });
@@ -252,9 +253,19 @@ export function SettingsSheet(props: {
               placeholder="none"
               value={props.code}
               onInput={(e) => props.setCode(e.currentTarget.value)}
-              onChange={() => setAccessCode(props.code || null)}
+              onChange={async () => {
+                setCodeError(null);
+                try {
+                  await setAccessCode(props.code || null);
+                } catch (e: any) {
+                  setCodeError(typeof e === "string" ? e : e?.message ?? "Could not set the code");
+                }
+              }}
             />
           </Row>
+          <Show when={codeError()}>
+            <div class="py-2 text-xs text-err">{codeError()}</div>
+          </Show>
         </Well>
 
         {/* Quality */}
@@ -262,16 +273,7 @@ export function SettingsSheet(props: {
           <Row label="USB link" sub="steady high quality, adaptive off">
             <Toggle
               checked={props.quality.usb_link}
-              onChange={(v) =>
-                props.patchQuality({ usb_link: v, adaptive: v ? false : props.quality.adaptive })
-              }
-            />
-          </Row>
-          <Row label="Adaptive quality" sub="scale to bandwidth">
-            <Toggle
-              checked={props.quality.adaptive}
-              disabled={props.quality.usb_link}
-              onChange={(v) => props.patchQuality({ adaptive: v })}
+              onChange={(v) => props.patchQuality({ usb_link: v })}
             />
           </Row>
           {/* Resolution / fps live in the per-device Profile editor — the single

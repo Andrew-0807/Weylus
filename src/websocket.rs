@@ -24,6 +24,39 @@ use crate::video::{EncoderOptions, VideoEncoder};
 /// closing, so only the last client to leave may re-arm the cursor barrier.
 static ACTIVE_CLIENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// One streaming device. A drop guard, so a panicking client is still counted out.
+struct ActiveClient;
+
+impl ActiveClient {
+    fn new() -> Self {
+        ACTIVE_CLIENTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        crate::virtual_display::release_cursor();
+        Self
+    }
+}
+
+impl Drop for ActiveClient {
+    fn drop(&mut self) {
+        // Last device disconnected: re-arm the cursor barrier so nothing wanders onto the blank
+        // virtual display until a device connects again.
+        if ACTIVE_CLIENTS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            crate::virtual_display::lock_out_cursor();
+        }
+    }
+}
+
+const EFFECTIVE_INFINITY: Duration = Duration::from_secs(3600 * 24 * 365 * 200);
+
+/// Time between two frames. The rate comes from the client; 0 or less means "no frames", and the
+/// clamp keeps extreme values from overflowing `Duration` or removing the frame cap.
+fn frame_interval(frame_rate: f64) -> Duration {
+    if frame_rate > 0.0 {
+        Duration::from_secs_f64((1.0 / frame_rate).clamp(0.001, EFFECTIVE_INFINITY.as_secs_f64()))
+    } else {
+        EFFECTIVE_INFINITY
+    }
+}
+
 struct VideoConfig {
     capturable: Box<dyn Capturable>,
     capture_cursor: bool,
@@ -136,8 +169,7 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
         FnUInput: Fn(),
     {
         // A device is now streaming: let the cursor reach the virtual display again.
-        ACTIVE_CLIENTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        crate::virtual_display::release_cursor();
+        let active = ActiveClient::new();
         for message in self.receiver.take().unwrap() {
             match message {
                 Ok(message) => {
@@ -167,6 +199,11 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
                         MessageInbound::ClientSettings(settings) => {
                             self.save_client_settings(settings)
                         }
+                        #[cfg(not(target_os = "linux"))]
+                        MessageInbound::ChooseCustomInputAreas => {
+                            warn!("Custom input areas are only supported on Linux.")
+                        }
+                        #[cfg(target_os = "linux")]
                         MessageInbound::ChooseCustomInputAreas => {
                             let (sender, receiver) = std::sync::mpsc::channel();
                             crate::input_area::get_input_area(sender);
@@ -191,11 +228,7 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
             }
         }
 
-        // Last device disconnected: re-arm the cursor barrier so nothing wanders onto the blank
-        // virtual display until a device connects again.
-        if ACTIVE_CLIENTS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
-            crate::virtual_display::lock_out_cursor();
-        }
+        drop(active);
 
         drop(self.video_sender);
         if let Err(err) = self.video_thread.join() {
@@ -377,7 +410,6 @@ fn handle_video<S: WeylusSender + Clone + 'static>(
     #[cfg(target_os = "windows")]
     let _win_timer = WinTimerGuard::new();
 
-    const EFFECTIVE_INFINITY: Duration = Duration::from_secs(3600 * 24 * 365 * 200);
     // How long a single event-driven capture may block waiting for the desktop to change.
     // Bounds the idle wake-up rate on a static screen (≈10 Hz → ~0% CPU) and the worst-case
     // latency for servicing a pause/config command while nothing is moving.
@@ -460,15 +492,7 @@ fn handle_video<S: WeylusSender + Clone + 'static>(
                     }
                 }
 
-                // The Duration type can not handle infinity, if the frame rate is set to 0 we just
-                // set the duration between two frames to a very long one, which is effectively
-                // infinity.
-                let d = 1.0 / config.frame_rate;
-                frame_duration = if d.is_finite() && config.frame_rate > 0.0 {
-                    Duration::from_secs_f64(d).min(EFFECTIVE_INFINITY)
-                } else {
-                    EFFECTIVE_INFINITY
-                };
+                frame_duration = frame_interval(config.frame_rate);
 
                 // Decide zero-copy eligibility: needs a shared D3D11 device and no downscale
                 // (nvenc can't scale). The cursor is composited on the GPU (gpu_cursor shaders in
@@ -845,6 +869,8 @@ pub fn weylus_websocket_channel(
                         Ok(msg) => {
                             if let Err(err) = sender_inbound.send(msg).await {
                                 warn!("Failed to forward inbound message to WeylusClientHandler: {err}.");
+                                // The handler is gone: close, so the client reconnects.
+                                break;
                             }
                         }
                         Err(err) => warn!("Failed to parse message: {err}"),
@@ -910,6 +936,15 @@ pub fn weylus_websocket_channel(
 #[cfg(test)]
 mod backpressure_tests {
     use super::*;
+
+    #[test]
+    fn frame_interval_survives_any_client_value() {
+        assert_eq!(frame_interval(50.0), Duration::from_millis(20));
+        for rate in [0.0, -1.0, f64::NAN, 1e-20, 1e-320] {
+            assert_eq!(frame_interval(rate), EFFECTIVE_INFINITY, "{rate}");
+        }
+        assert_eq!(frame_interval(f64::INFINITY), Duration::from_millis(1));
+    }
     use crate::protocol::MessageOutbound;
 
     // Guards the drop-don't-buffer signal: queued() must rise as messages back up (easy to get

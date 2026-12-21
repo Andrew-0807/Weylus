@@ -14,7 +14,6 @@ export interface VideoConfig {
   width: number;
   height: number;
   fps: number;
-  letterbox: boolean;
 }
 
 export interface Profile {
@@ -38,10 +37,6 @@ export interface ServerStatus {
 
 export interface QualitySettings {
   usb_link: boolean;
-  adaptive: boolean;
-  width: number;
-  height: number;
-  fps: number;
 }
 
 export interface DeviceInfo {
@@ -61,7 +56,7 @@ export interface BarrierStatus {
 export const CUSTOM_PRESET_KEY = "weylus_custom_preset";
 
 export function defaultVideo(): VideoConfig {
-  return { width: 2560, height: 1440, fps: 90, letterbox: true };
+  return { width: 2560, height: 1440, fps: 90 };
 }
 
 export function loadCustomPreset(): Profile {
@@ -169,6 +164,10 @@ export const onDeviceChanged = (cb: (devices: DeviceInfo[]) => void): Promise<Un
 /** Fires when the server starts/stops from the tray menu. */
 export const onServerStatusChanged = (cb: (running: boolean) => void): Promise<UnlistenFn> =>
   listen<boolean>("server-status-changed", (e) => cb(e.payload));
+
+/** Fires with the reason when a start from the tray menu fails. */
+export const onServerError = (cb: (message: string) => void): Promise<UnlistenFn> =>
+  listen<string>("server-error", (e) => cb(e.payload));
 
 /** Fires once when an unknown device first connects (first-contact, D8).
  *  Payload is `[serial, label]`. The prompt is also derivable from the

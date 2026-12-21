@@ -63,6 +63,8 @@ pub enum DeviceEvent {
 #[derive(Clone)]
 pub struct WatcherConfig {
     pub web_port: Arc<AtomicU16>,
+    /// The server's access code, handed to the shell so zero-touch connect still works with one.
+    pub access_code: Arc<std::sync::Mutex<Option<String>>>,
     /// Path to `com.weylus.shell` APK to auto-install if missing (D13). `None`
     /// skips install — dev runs without a bundled APK; the Tauri installer sets it.
     pub apk_path: Option<String>,
@@ -120,16 +122,42 @@ impl DeviceWatcher {
         }
         ProfileStore::save(serial, profile)?;
         ensure_virtual_display(serial, profile);
-        let port = self.config.web_port.load(Ordering::Relaxed);
-        adb::open_app(serial, &shell_url(port, serial, profile))?;
+        adb::open_app(serial, &shell_url(&self.config, serial, profile))?;
         Ok(true)
     }
 
-    /// Persist the user's choice for a previously-unknown device and, if the
-    /// device is currently connected, re-launch the shell in the new role. Called
-    /// by the UI when the one-time NewDevice prompt is answered.
-    pub fn resolve_new_device(&self, serial: &str, preset: Profile, web_port: u16) {
-        resolve_new_device(serial, preset, web_port);
+    /// Persist the user's chosen preset for a newly-seen device and re-launch the shell in that
+    /// role if the device is reachable. After this the device is "known" and never prompts again.
+    pub fn resolve_new_device(&self, serial: &str, preset: &Profile) -> io::Result<()> {
+        ProfileStore::save(serial, preset)?;
+        ensure_virtual_display(serial, preset);
+        // The tunnel is already up from auto-connect.
+        if let Err(e) = adb::open_app(serial, &shell_url(&self.config, serial, preset)) {
+            debug!("Re-launch after resolve for {serial} failed (device may be gone): {e}");
+        }
+        Ok(())
+    }
+
+    /// Moves every connected device to the current port and access code. Only a shell already in
+    /// the foreground is re-launched, so this never opens the app by itself.
+    pub fn refresh_connected(&self) {
+        let serials: Vec<String> = self.tunnels.lock().unwrap().keys().cloned().collect();
+        for serial in serials {
+            let port = self.config.web_port.load(Ordering::Relaxed);
+            let refreshed = replace_tunnel(&self.tunnels, &serial, || {
+                ReverseTunnel::establish(&serial, port)
+            })
+            .and_then(|()| {
+                if adb::is_app_foreground(&serial, "com.weylus.shell")? {
+                    let profile = ProfileStore::load(&serial);
+                    adb::open_app(&serial, &shell_url(&self.config, &serial, &profile))?;
+                }
+                Ok(())
+            });
+            if let Err(e) = refreshed {
+                warn!("Could not move {serial} to the new server settings: {e}");
+            }
+        }
     }
 }
 
@@ -366,8 +394,7 @@ fn establish_and_launch(
         }
     }
 
-    let url = shell_url(port, serial, profile);
-    adb::open_app(serial, &url)
+    adb::open_app(serial, &shell_url(config, serial, profile))
 }
 
 /// Honors the profile's `source` axis (D6): a virtual profile wants the stream to come from the
@@ -390,12 +417,10 @@ fn ensure_virtual_display(serial: &str, profile: &Profile) {
     }
 }
 
-/// Build the loopback URL handed to the shell, carrying the Profile's role.
-///
-/// ponytail: access-code is NOT appended here — the zero-touch launch mirrors the
-/// current manual-connect path (`gui.rs`), which also omits it. LAN-vs-USB auth
-/// policy is deferred (BUILD-SPEC open question #4) — do not silently decide it.
-fn shell_url(port: u16, serial: &str, profile: &Profile) -> String {
+/// Build the loopback URL handed to the shell, carrying the Profile's role and the access code: a
+/// device the user authorized for USB debugging is trusted with it (BUILD-SPEC open question #4).
+fn shell_url(config: &WatcherConfig, serial: &str, profile: &Profile) -> String {
+    let port = config.web_port.load(Ordering::Relaxed);
     // The PC owns the session's video + input axes (D6). Carry them so the client
     // applies the Profile instead of its own sliders/checkboxes — a single, PC-side
     // source of truth. `lib.ts` reads ?w/?h/?fps/?input and hides the now-redundant
@@ -416,6 +441,10 @@ fn shell_url(port: u16, serial: &str, profile: &Profile) -> String {
         v.fps,
         input,
     );
+    if let Some(code) = config.access_code.lock().unwrap().as_deref() {
+        url.push_str("&access_code=");
+        url.extend(url::form_urlencoded::byte_serialize(code.as_bytes()));
+    }
     // Virtual sources: point the client at the virtual monitor so it streams that
     // instead of the primary (the source axis isn't otherwise carried in the URL).
     if matches!(profile.source, Source::Virtual | Source::VirtualSole) {
@@ -437,22 +466,6 @@ fn device_label(serial: &str) -> String {
         .and_then(|devs| devs.into_iter().find(|d| d.serial == serial))
         .map(|d| d.label())
         .unwrap_or_else(|| serial.to_string())
-}
-
-// ── UI-facing API (Tauri panel) ─────────────────────────────────────────────────
-
-/// Persist the user's chosen preset for a newly-seen device and re-launch the
-/// shell in that role if the device is reachable. After this the device is
-/// "known" and never prompts again.
-pub fn resolve_new_device(serial: &str, preset: Profile, web_port: u16) {
-    if let Err(e) = ProfileStore::save(serial, &preset) {
-        warn!("Failed to save profile for {serial}: {e}");
-    }
-    // Re-launch in the chosen role (the tunnel is already up from auto-connect).
-    let url = shell_url(web_port, serial, &preset);
-    if let Err(e) = adb::open_app(serial, &url) {
-        debug!("Re-launch after resolve for {serial} failed (device may be gone): {e}");
-    }
 }
 
 // ── adb host-protocol wire helpers ──────────────────────────────────────────────

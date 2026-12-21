@@ -1608,6 +1608,16 @@ function handle_messages(
     // Throttle for stream-restart recovery so a burst of append errors can't spam the server
     // with config requests (each restart is a fresh MediaSource + IDR).
     let last_recover = 0;
+    let recover_timer: number | null = null;
+    function recover() {
+        if (recover_timer !== null)
+            return;
+        recover_timer = window.setTimeout(() => {
+            recover_timer = null;
+            last_recover = Date.now();
+            settings.send_server_config();
+        }, Math.max(0, last_recover + 1000 - Date.now()));
+    }
     function upd_buf() {
         if (sourceBuffer == null)
             return;
@@ -1633,11 +1643,7 @@ function handle_messages(
                     if (sourceBuffer.updating)
                         sourceBuffer.abort();
                     try { sourceBuffer.remove(0, Infinity); } catch (_) {}
-                    let now = Date.now();
-                    if (settings && now - last_recover > 1000) {
-                        last_recover = now;
-                        settings.send_server_config();
-                    }
+                    recover();
                 }
             }
         }
@@ -1648,18 +1654,24 @@ function handle_messages(
             if (typeof msg == "string") {
                 if (msg == "NewVideo") {
                     let MS = window.ManagedMediaSource ? window.ManagedMediaSource : window.MediaSource;
-                    mediaSource = new MS();
+                    let source: MediaSource = new MS();
+                    mediaSource = source;
                     sourceBuffer = null;
-                    video.src = URL.createObjectURL(mediaSource);
-                    mediaSource.addEventListener("sourceopen", (_) => {
+                    queue = []; // fragments of the previous stream
+                    URL.revokeObjectURL(video.src);
+                    video.src = URL.createObjectURL(source);
+                    source.addEventListener("sourceopen", (_) => {
+                        // Replaced by a newer stream before it opened.
+                        if (source !== mediaSource)
+                            return;
                         let mimeType = 'video/mp4; codecs="avc1.4D403D"';
                         if (!MS.isTypeSupported(mimeType))
                             mimeType = "video/mp4";
-                        sourceBuffer = mediaSource.addSourceBuffer(mimeType);
+                        sourceBuffer = source.addSourceBuffer(mimeType);
                         sourceBuffer.addEventListener("updateend", upd_buf);
                         // try to recover from errors by restarting the video
-                        if (sourceBuffer.onerror)
-                            sourceBuffer.onerror = () => settings.send_server_config();
+                        sourceBuffer.onerror = recover;
+                        upd_buf();
                     })
                 } else if (msg == "ConfigOk") {
                     onConfigOk();

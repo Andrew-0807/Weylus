@@ -531,6 +531,7 @@ fn friendly_name(activate: &IMFActivate) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::video::peak_bitrate_cap;
 
     #[test]
     fn bitrate_cap_matches_the_c_encoder() {

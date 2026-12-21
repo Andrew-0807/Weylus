@@ -8,7 +8,7 @@
 
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -43,8 +43,6 @@ pub struct VideoConfig {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
-    /// Letterbox (pillarbox on a 20:9 screen) to preserve aspect ratio.
-    pub letterbox: bool,
 }
 
 impl VideoConfig {
@@ -70,13 +68,12 @@ pub struct ClientSettings {
 }
 
 impl Default for VideoConfig {
-    /// The BUILD-SPEC quality bar (D5): 2560x1440 @ 90 fps, letterboxed.
+    /// The BUILD-SPEC quality bar (D5): 2560x1440 @ 90 fps.
     fn default() -> Self {
         Self {
             width: 2560,
             height: 1440,
             fps: 90,
-            letterbox: true,
         }
     }
 }
@@ -154,7 +151,6 @@ impl Profile {
             width: s.width,
             height: s.height,
             fps: s.fps,
-            ..self.video
         };
         if !video.is_valid() {
             return None;
@@ -201,24 +197,25 @@ impl ProfileStore {
     /// Path to a single device's profile file. adb serials for network devices
     /// contain `:` (e.g. `192.168.0.5:5555`), which is invalid on Windows
     /// filesystems, so the serial is sanitized to a filesystem-safe token.
-    fn profile_path(serial: &str) -> Option<PathBuf> {
-        let mut dir = Self::profiles_dir()?;
-        dir.push(format!("{}.json", sanitize_serial(serial)));
-        Some(dir)
+    fn profile_path(dir: &Path, serial: &str) -> PathBuf {
+        dir.join(format!("{}.json", sanitize_serial(serial)))
     }
 
     /// Load the profile for `serial`, falling back to [`Profile::default`] if
     /// none is saved. Never errors out the caller: IO/parse failures are logged
     /// and the default is returned.
     pub fn load(serial: &str) -> Profile {
-        let path = match Self::profile_path(serial) {
-            Some(p) => p,
+        match Self::profiles_dir() {
+            Some(dir) => Self::load_from(&dir, serial),
             None => {
                 warn!("Failed to resolve config directory for profiles.");
-                return Profile::default();
+                Profile::default()
             }
-        };
-        match fs::read_to_string(&path) {
+        }
+    }
+
+    fn load_from(dir: &Path, serial: &str) -> Profile {
+        match fs::read_to_string(Self::profile_path(dir, serial)) {
             Ok(s) => match serde_json::from_str(&s) {
                 Ok(profile) => profile,
                 Err(e) => {
@@ -243,18 +240,19 @@ impl ProfileStore {
                 "could not resolve config directory for profiles",
             )
         })?;
-        fs::create_dir_all(&dir)?;
-        let path = dir.join(format!("{}.json", sanitize_serial(serial)));
+        Self::save_to(&dir, serial, profile)
+    }
+
+    fn save_to(dir: &Path, serial: &str, profile: &Profile) -> io::Result<()> {
+        fs::create_dir_all(dir)?;
         let json = serde_json::to_string_pretty(profile)?;
-        fs::write(path, json)
+        fs::write(Self::profile_path(dir, serial), json)
     }
 
     /// Whether a profile is already saved for `serial`. Used by the
     /// first-contact flow to distinguish a known device from an unknown one.
     pub fn exists(serial: &str) -> bool {
-        Self::profile_path(serial)
-            .map(|p| p.exists())
-            .unwrap_or(false)
+        Self::profiles_dir().is_some_and(|dir| Self::profile_path(&dir, serial).exists())
     }
 }
 
@@ -292,7 +290,6 @@ mod tests {
         assert_eq!(patched.source, Source::VirtualSole);
         assert_eq!(patched.input, Input::Pointer);
         assert_eq!((patched.video.width, patched.video.fps), (2040, 120));
-        assert!(patched.video.letterbox);
         assert_eq!(patched.monitor, None);
 
         let primary = ClientSettings {
@@ -354,7 +351,7 @@ mod tests {
         let json = serde_json::to_string(&profile).unwrap();
         assert_eq!(
             json,
-            r#"{"source":"virtual","input":"none","video":{"width":2560,"height":1440,"fps":90,"letterbox":true}}"#
+            r#"{"source":"virtual","input":"none","video":{"width":2560,"height":1440,"fps":90}}"#
         );
         let back: Profile = serde_json::from_str(&json).unwrap();
         assert_eq!(profile, back);
@@ -408,10 +405,7 @@ mod tests {
     #[test]
     fn video_default_is_quality_bar() {
         let v = VideoConfig::default();
-        assert_eq!(
-            (v.width, v.height, v.fps, v.letterbox),
-            (2560, 1440, 90, true)
-        );
+        assert_eq!((v.width, v.height, v.fps), (2560, 1440, 90));
     }
 
     #[test]
@@ -427,39 +421,27 @@ mod tests {
         assert_eq!(sanitize_serial("ABC123XYZ"), "ABC123XYZ");
     }
 
-    /// End-to-end store test against a unique temp dir. Overrides the config
-    /// dir via the `XDG_CONFIG_HOME` / `HOME` mechanism is not portable, so we
-    /// exercise the same serialization + path logic the store uses directly.
     #[test]
     fn store_load_save_round_trip() {
-        // Unique temp scratch dir.
-        let mut dir = std::env::temp_dir();
-        dir.push(format!(
-            "weylus_profile_test_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-
+        let dir = std::env::temp_dir().join(format!("weylus_profile_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
         let serial = "192.168.0.5:5555";
-        let path = dir.join(format!("{}.json", sanitize_serial(serial)));
+        assert_eq!(ProfileStore::load_from(&dir, serial), Profile::default());
 
-        // Unknown serial -> no file yet.
-        assert!(!path.exists());
+        ProfileStore::save_to(&dir, serial, &Profile::mini_pc()).unwrap();
+        assert_eq!(ProfileStore::load_from(&dir, serial), Profile::mini_pc());
 
-        // Save a profile, then read it back exactly.
-        let profile = Profile::mini_pc();
-        let json = serde_json::to_string_pretty(&profile).unwrap();
-        fs::write(&path, &json).unwrap();
-        assert!(path.exists());
+        // Older versions saved a `letterbox` field.
+        let old = r#"{"source":"virtual","input":"none","video":{"width":2560,"height":1440,"fps":90,"letterbox":true}}"#;
+        fs::write(ProfileStore::profile_path(&dir, serial), old).unwrap();
+        assert_eq!(
+            ProfileStore::load_from(&dir, serial),
+            Profile::second_display()
+        );
 
-        let loaded: Profile = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(loaded, profile);
+        fs::write(ProfileStore::profile_path(&dir, serial), "{broken").unwrap();
+        assert_eq!(ProfileStore::load_from(&dir, serial), Profile::default());
 
-        // Cleanup.
         fs::remove_dir_all(&dir).unwrap();
     }
 

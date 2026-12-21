@@ -177,44 +177,6 @@ impl Drop for ReverseTunnel {
     }
 }
 
-/// Open `url` in the device's default browser via `am start`.
-///
-/// Because USB debugging is already enabled for the reverse tunnel, we can ask
-/// Android to launch a VIEW intent for the loopback URL the tunnel exposes
-/// (`http://127.0.0.1:<port>`), so the tablet's browser opens Weylus without the
-/// user typing anything. Uses `am start -a android.intent.action.VIEW -d <url>`.
-pub fn open_url(serial: &str, url: &str) -> io::Result<()> {
-    // `adb shell` runs the command through the *device's* shell, which treats an
-    // unquoted `&` (present in multi-param URLs like `?role=x&capturable=y`) as a
-    // background operator and truncates the URL. Single-quote it so it arrives whole.
-    let quoted = format!("'{url}'");
-    let output = adb_command()
-        .args([
-            "-s",
-            serial,
-            "shell",
-            "am",
-            "start",
-            "-a",
-            "android.intent.action.VIEW",
-            "-d",
-            &quoted,
-        ])
-        .output()?;
-    check_status(&output, "adb shell am start")?;
-    // `am start` prints "Error: ..." to stdout while still exiting 0 when no
-    // activity can handle the intent (e.g. no browser installed); surface that.
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if stdout.contains("Error:") {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!("am start could not open {url}: {}", stdout.trim()),
-        ));
-    }
-    debug!("Opened {url} on device {serial}.");
-    Ok(())
-}
-
 /// Launch the Weylus Android shell directly, injecting the loopback URL.
 ///
 /// Shells out to `am start -n com.weylus.shell/.NativeStreamActivity -a android.intent.action.VIEW
@@ -262,20 +224,6 @@ pub fn open_app(serial: &str, url: &str) -> io::Result<()> {
 pub fn start_server() -> io::Result<()> {
     let output = adb_command().arg("start-server").output()?;
     check_status(&output, "adb start-server")
-}
-
-/// Whether `pkg` (e.g. `com.weylus.shell`) is installed on the device.
-///
-/// Uses `pm list packages <pkg>`, which prints `package:<pkg>` iff installed.
-/// Used by the zero-touch flow to decide whether an `adb install` is needed (D13).
-pub fn is_package_installed(serial: &str, pkg: &str) -> io::Result<bool> {
-    let output = adb_command()
-        .args(["-s", serial, "shell", "pm", "list", "packages", pkg])
-        .output()?;
-    check_status(&output, "adb shell pm list packages")?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    // `pm list packages` does substring matching, so confirm an exact line.
-    Ok(stdout.lines().any(|l| l.trim() == format!("package:{pkg}")))
 }
 
 /// The device's physical panel size in landscape order (`width >= height`), from `wm size`.
