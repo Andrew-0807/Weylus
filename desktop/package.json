@@ -1,6 +1,6 @@
 {
   "name": "weylus-desktop",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Weylus desktop control panel (Tauri + SolidJS)",
   "type": "module",
   "scripts": {

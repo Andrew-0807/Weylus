@@ -1,6 +1,6 @@
 [package]
 name = "weylus-desktop"
-version = "0.1.0"
+version = "0.2.0"
 description = "Weylus tray-resident desktop control panel"
 edition = "2021"
 
