@@ -1,99 +1,175 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+/* Hallmark · shape: app screen · genre: modern-minimal · theme: Ultraviolet (deal 1/3, seed desktop-tray-control-panel-cd1a·2257dacb·2026-12-21·r0) · redesign: full
+ * nav: top bar, the wordmark and two tabs · signature: the stream line, the server's state set large beside its address and its one switch · states: loading, empty, error, full · ultraviolet: lavender, night under prefers-color-scheme
+ * axes: light/geometric-sans/cool · posture: committed · contrast: pass · v2.0.0 */
+/* Hallmark · pre-emit critique: P4 H4 E4 S4 R5 V4 · weakest: S, a settings screen could be anyone's; led with the stream line (the server's real state and address) instead of a logo header over cards */
+/* Hallmark · dropped the server URL link · inside Tauri it navigated the panel window away with no way back; the address is selectable text with a copy action */
+/* Hallmark · dropped the device <select>, the "Adaptive quality" and "Preserve aspect ratio" switches · the select became a list of device rows; both switches had no effect (nothing saved or read them) */
+/* Hallmark · reworded "profile — galaxy tab s9" to "profile for galaxy tab s9" · 19 names the dash */
+/* Hallmark · the Settings overlay became a tab: its toggle, port and access-code handlers were rewritten (saveToggle, load) to report failures, every command they called is still called */
+@import "./tokens.css";
+@import "./base.css" layer(base);
 
-/* ── Luminous Glass tokens — mirror of www/static/style.css (DESIGN.md) ──────
-   Single source of truth for both color modes. Tailwind (tailwind.config.js)
-   references these vars; keep values in lockstep with the web client. */
+/* Outfit and Onest, bundled: the panel runs offline. */
+@font-face { font-family: "Outfit"; src: url("/fonts/outfit-latin-wght-normal.woff2") format("woff2-variations"); font-weight: 100 900; font-display: swap; unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+@font-face { font-family: "Outfit"; src: url("/fonts/outfit-latin-ext-wght-normal.woff2") format("woff2-variations"); font-weight: 100 900; font-display: swap; unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF; }
+@font-face { font-family: "Onest"; src: url("/fonts/onest-latin-wght-normal.woff2") format("woff2-variations"); font-weight: 100 900; font-display: swap; unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+@font-face { font-family: "Onest"; src: url("/fonts/onest-latin-ext-wght-normal.woff2") format("woff2-variations"); font-weight: 100 900; font-display: swap; unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF; }
+
 :root {
-  --accent: #2f6bff;
-  --accent-hover: #4f83ff;
-  --accent-active: #2357db;
-  --accent-dim: rgba(47, 107, 255, 0.15);
-
-  --glass: rgba(255, 255, 255, 0.72);
-  --glass-strong: rgba(255, 255, 255, 0.86);
-  --well: rgba(118, 130, 156, 0.10);
-  --well-hover: rgba(118, 130, 156, 0.16);
-  --hairline: rgba(12, 18, 40, 0.08);
-
-  --fg: #0b0d14;
-  --fg-secondary: #596174;
-  --fg-muted: #8b93a4;
-
-  --ok: #17b368;
-  --warn: #ef9d16;
-  --err: #f0433c;
-
-  /* opaque window surface */
-  --surface: #eef1f7;
+  --color-warn: oklch(52% 0.13 70);
+  --color-accent-text: var(--color-accent); /* violet as text: lifted in the night colourway to stay readable */
+  --page: 720px;
 }
 
+/* Night colourway: follows the OS setting on Windows and Linux alike. */
 @media (prefers-color-scheme: dark) {
   :root {
-    --accent-hover: #4f83ff;
-    --glass: rgba(28, 30, 40, 0.72);
-    --glass-strong: rgba(34, 37, 49, 0.82);
-    --well: rgba(255, 255, 255, 0.07);
-    --well-hover: rgba(255, 255, 255, 0.12);
-    --hairline: rgba(255, 255, 255, 0.10);
-
-    --fg: #f5f7fb;
-    --fg-secondary: rgba(236, 239, 247, 0.64);
-    --fg-muted: rgba(236, 239, 247, 0.44);
-
-    --ok: #2fd27f;
-    --warn: #ffb23d;
-    --err: #ff5b52;
-
-    --surface: #0e1017;
+    color-scheme: dark;
+    --color-paper: oklch(14% 0.02 290); --color-paper-2: oklch(17.5% 0.025 290); --color-paper-3: oklch(21% 0.03 290);
+    --color-ink: oklch(92% 0.04 300); --color-ink-2: oklch(80% 0.05 300); --color-muted: oklch(68% 0.06 300);
+    --color-rule: oklch(28% 0.04 290); --color-rule-2: oklch(44% 0.07 292);
+    --color-accent: oklch(55% 0.25 290); --color-accent-deep: oklch(48% 0.24 290); --color-accent-soft: oklch(36% 0.09 293);
+    --color-accent-ink: oklch(97% 0.01 300); --color-focus: oklch(62% 0.22 290);
+    --color-error: oklch(70% 0.16 27); --color-success: oklch(72% 0.14 150); --color-warn: oklch(78% 0.13 75);
+    --color-accent-text: oklch(74% 0.16 292);
   }
 }
 
-/* Geist, self-hosted (offline). ponytail: fonts are copied from
-   www/static/fonts by the bundler — see INTEGRATION.md. Falls back to
-   system-ui until then. */
-@font-face { font-family: "Geist"; src: url("/fonts/Geist-Regular.woff2") format("woff2"); font-weight: 400; font-display: swap; }
-@font-face { font-family: "Geist"; src: url("/fonts/Geist-Medium.woff2") format("woff2"); font-weight: 500; font-display: swap; }
-@font-face { font-family: "Geist"; src: url("/fonts/Geist-SemiBold.woff2") format("woff2"); font-weight: 600; font-display: swap; }
-@font-face { font-family: "Geist Mono"; src: url("/fonts/GeistMono-Regular.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+html, body, #root { height: 100%; }
+body { font-size: var(--text-sm); }
 
-html, body, #root { height: 100%; margin: 0; overflow: hidden; }
-
-body {
-  /* The Tauri window is transparent, so this fill makes the window the surface. */
-  background: var(--surface);
-  color: var(--fg);
-  font-family: "Geist", system-ui, -apple-system, "Segoe UI", sans-serif;
-  -webkit-font-smoothing: antialiased;
+/* ── Shell ─────────────────────────────────────────────────────────────── */
+.app { display: grid; grid-template-rows: auto 1fr auto; min-height: 100%; }
+.bar {
+  position: sticky; top: 0; z-index: var(--z-sticky-nav);
+  display: flex; align-items: center; justify-content: space-between; gap: var(--space-md);
+  padding: var(--space-sm) var(--space-lg);
+  background: var(--color-paper); border-bottom: var(--rule-hair) solid var(--color-rule);
 }
-
-/* Tabular numerals on gauges (fps, values) per DESIGN.md. */
-.tnum { font-variant-numeric: tabular-nums; }
-
-/* Scrollbars: thin, trackless, translucent thumb that picks up the fg tint —
-   an unobtrusive glass-material scroll edge, not the default chunky OS bar.
-   WebView2 is Chromium, so ::-webkit-* applies; Firefox falls back to the
-   scrollbar-* props. */
-* {
-  scrollbar-width: thin;
-  scrollbar-color: var(--fg-muted) transparent;
+.brand { display: flex; align-items: center; gap: var(--space-xs); font: 500 var(--text-lg)/1 var(--font-display); letter-spacing: var(--tracking-display); }
+.tabs { display: flex; gap: var(--space-2xs); }
+.tab, .btn, .link, .seg__opt span, .device__pick { cursor: pointer; }
+.tab {
+  min-height: 36px; padding: 0 var(--space-md); border: 0; border-radius: var(--radius-pill);
+  background: transparent; color: var(--color-muted);
+  font: 500 var(--text-sm)/1 var(--font-display); text-transform: lowercase;
+  transition: background-color var(--dur-micro) var(--ease-out), color var(--dur-micro) var(--ease-out);
 }
-::-webkit-scrollbar { width: 10px; height: 10px; }
-::-webkit-scrollbar-track { background: transparent; }
-::-webkit-scrollbar-thumb {
-  background-color: var(--fg-muted);
-  border-radius: 999px;
-  /* padding around the thumb via a transparent border, so it reads as a thin
-     pill floating in the gutter rather than filling it. */
-  border: 3px solid transparent;
-  background-clip: padding-box;
-}
-::-webkit-scrollbar-thumb:hover { background-color: var(--fg-secondary); }
-::-webkit-scrollbar-corner { background: transparent; }
+.tab:hover { color: var(--color-ink); }
+.tab:active { background: var(--color-paper-3); }
+.tab[aria-selected="true"] { background: var(--color-paper-2); color: var(--color-ink); }
 
-/* iOS spring for the one authored moment: Settings opening. */
-@keyframes sheet-in {
-  from { opacity: 0; transform: translateY(14px) scale(0.985); }
-  to { opacity: 1; transform: none; }
+.page { display: flex; flex-direction: column; gap: var(--space-xl); width: 100%; max-width: var(--page); margin-inline: auto; padding: var(--space-lg) var(--space-lg) var(--space-2xl); }
+
+/* ── The stream line: the server's state, set large ───────────────────── */
+.stream {
+  display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: var(--space-md);
+  padding: var(--space-lg); border-radius: var(--radius-card); background: var(--color-paper-2);
 }
+.stream__text { display: flex; flex-direction: column; gap: var(--space-xs); min-width: 0; flex: 1 1 18rem; }
+.stream__state { font: 300 var(--text-3xl)/0.95 var(--font-display); letter-spacing: var(--tracking-display); text-transform: lowercase; color: var(--color-muted); }
+.stream:has(.stream__url) .stream__state { color: var(--color-accent-text); }
+.stream__where { color: var(--color-ink-2); overflow-wrap: anywhere; }
+.stream__url { font-weight: 500; color: var(--color-ink); user-select: all; }
+
+/* ── Sections and rows ────────────────────────────────────────────────── */
+.section { display: flex; flex-direction: column; min-width: 0; }
+.section__head { display: flex; align-items: baseline; justify-content: space-between; padding-bottom: var(--space-sm); border-bottom: var(--rule-hair) solid var(--color-rule); }
+.section h2 { font-size: var(--text-section); text-transform: lowercase; max-width: none; }
+.proper { text-transform: none; }
+.rows > * + * { border-top: var(--rule-hair) solid var(--color-rule); }
+.row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-xs) var(--space-md); min-height: 56px; margin: 0; padding: var(--space-sm) 0; }
+.row__text { display: flex; flex-direction: column; gap: var(--space-3xs); flex: 1 1 12rem; min-width: 0; }
+.row__label { color: var(--color-ink); font-size: var(--text-md); }
+.row__sub { color: var(--color-muted); font-size: var(--text-sm); min-height: 1lh; }
+.row__ctl { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-xs); max-width: 100%; }
+.row--actions .row__sub { flex: 1 1 12rem; }
+.row--skeleton { border-radius: var(--radius-card); background: var(--color-paper-2); animation: breathe 1.4s var(--ease-in-out) infinite alternate; }
+@keyframes breathe { to { opacity: 0.5; } }
+.empty { padding: var(--space-lg) 0; color: var(--color-muted); max-width: 46ch; }
+.times { color: var(--color-muted); }
+.text-warn { color: var(--color-warn); }
+.text-error { color: var(--color-error); }
+
+/* ── Devices ──────────────────────────────────────────────────────────── */
+.devices { margin: 0; padding: 0; list-style: none; }
+.device { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-xs) var(--space-md); padding: var(--space-sm) 0; }
+.device + .device { border-top: var(--rule-hair) solid var(--color-rule); }
+.device__pick { display: flex; flex-direction: column; gap: var(--space-3xs); flex: 1 1 14rem; min-width: 0; margin: 0; padding: 0; border: 0; background: none; color: inherit; text-align: left; font: inherit; }
+p.device__pick { cursor: default; }
+.device__name { font: 500 var(--text-lg)/1.2 var(--font-display); letter-spacing: -0.01em; transition: color var(--dur-micro) var(--ease-out); }
+.device__pick:hover .device__name, .device.is-selected .device__name { color: var(--color-accent-text); }
+.device__meta { color: var(--color-muted); font-size: var(--text-sm); }
+.first-contact { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-sm) var(--space-md); width: 100%; }
+.first-contact__choices { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-xs); }
+
+/* ── Controls: eight states each ──────────────────────────────────────── */
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; min-height: 36px; padding: 0 var(--space-md);
+  border: 0; border-radius: var(--radius-pill); white-space: nowrap;
+  font: 500 var(--text-sm)/1 var(--font-display); text-transform: lowercase;
+  transition: background-color var(--dur-micro) var(--ease-out), color var(--dur-micro) var(--ease-out), transform var(--dur-micro) var(--ease-out);
+}
+.btn--primary { background: var(--color-accent); color: var(--color-accent-ink); }
+.btn--primary:hover { background: var(--color-accent-deep); }
+.btn--quiet { background: transparent; color: var(--color-ink); box-shadow: inset 0 0 0 1.5px var(--color-rule-2); }
+.btn--quiet:hover { background: var(--color-paper-2); }
+.btn--danger { background: transparent; color: var(--color-error); box-shadow: inset 0 0 0 1.5px color-mix(in oklab, var(--color-error) 55%, transparent); }
+.btn--danger:hover { background: color-mix(in oklab, var(--color-error) 10%, transparent); }
+.btn:active, .tab:active { transform: translateY(1px); }
+.btn:disabled { opacity: 0.55; cursor: not-allowed; transform: none; }
+.btn[aria-busy="true"] { cursor: progress; }
+
+.link { display: inline-flex; align-items: center; min-height: 32px; padding: 0; border: 0; background: none; color: var(--color-accent-text); font: 500 var(--text-sm)/1.2 var(--font-display); text-transform: lowercase; text-underline-offset: 0.2em; }
+.link:hover { text-decoration: underline; }
+.link:active { color: var(--color-accent-deep); }
+
+.switch {
+  position: relative; flex: none; width: 44px; height: 26px; padding: 0; border: 0; border-radius: var(--radius-pill);
+  background: var(--color-paper-3); box-shadow: inset 0 0 0 1.5px var(--color-rule-2);
+  transition: background-color var(--dur-short) var(--ease-out), box-shadow var(--dur-short) var(--ease-out);
+}
+.switch__thumb { position: absolute; top: 4px; left: 4px; width: 18px; height: 18px; border-radius: 50%; background: var(--color-muted); transition: transform var(--dur-short) var(--ease-out), background-color var(--dur-short) var(--ease-out); }
+.switch:hover { box-shadow: inset 0 0 0 1.5px var(--color-ink-2); }
+.switch:active .switch__thumb { transform: scale(0.9); }
+.switch[aria-checked="true"] { background: var(--color-accent); box-shadow: none; }
+.switch[aria-checked="true"] .switch__thumb { background: var(--color-accent-ink); transform: translateX(18px); }
+.switch:disabled { opacity: 0.55; cursor: not-allowed; }
+
+.seg { display: flex; flex-wrap: wrap; gap: var(--space-2xs); margin: 0; padding: 0; border: 0; min-width: 0; }
+.seg__opt { position: relative; }
+.seg__opt input { position: absolute; opacity: 0; width: 1px; height: 1px; margin: 0; }
+.seg__opt span {
+  display: inline-flex; align-items: center; min-height: 32px; padding: 0 var(--space-sm); border-radius: var(--radius-pill);
+  box-shadow: inset 0 0 0 1.5px var(--color-rule-2);
+  font: 500 var(--text-sm)/1 var(--font-display); text-transform: lowercase; white-space: nowrap;
+  transition: background-color var(--dur-micro) var(--ease-out), color var(--dur-micro) var(--ease-out);
+}
+.seg__opt:hover span { background: var(--color-paper-2); }
+.seg__opt input:active + span { background: var(--color-paper-3); }
+.seg__opt input:checked + span { background: var(--color-accent); color: var(--color-accent-ink); box-shadow: none; }
+.seg__opt { border-radius: var(--radius-pill); }
+.seg__opt:has(input:focus-visible) { outline: 2px solid var(--color-focus); outline-offset: 2px; }
+
+.field {
+  min-height: 36px; padding: 0 var(--space-sm); border: 0; border-radius: var(--radius-pill);
+  background: var(--color-paper); color: var(--color-ink); box-shadow: inset 0 0 0 1.5px var(--color-muted);
+  font: 400 var(--text-sm)/1 var(--font-body); max-width: 100%;
+  outline: 2px solid transparent; outline-offset: 2px;
+}
+.field:hover { box-shadow: inset 0 0 0 1.5px var(--color-ink-2); }
+.field:focus-visible { outline-color: var(--color-focus); box-shadow: inset 0 0 0 1.5px var(--color-ink); }
+.field::placeholder { color: var(--color-muted); }
+.field--num { width: 6.5rem; text-align: right; }
+select.field { padding-right: var(--space-xs); }
+
+/* ── Notice line ──────────────────────────────────────────────────────── */
+.notice { position: sticky; bottom: 0; z-index: var(--z-toast); padding: 0 var(--space-lg) var(--space-md); pointer-events: none; }
+.notice__line {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--space-md);
+  max-width: calc(var(--page) - 2 * var(--space-lg)); margin: 0 auto; padding: var(--space-sm) var(--space-md);
+  border-radius: var(--radius-card); background: var(--color-ink); color: var(--color-paper);
+  pointer-events: auto; overflow-wrap: anywhere;
+}
+.notice__line.is-error { background: var(--color-paper-3); color: var(--color-ink); box-shadow: inset 0 0 0 1.5px var(--color-error); }
+.notice__line .link { color: inherit; flex: none; }
