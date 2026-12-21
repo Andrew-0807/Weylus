@@ -1,5 +1,5 @@
-/* Hallmark · shape: app screen · genre: modern-minimal · theme: Ultraviolet (deal 1/3, seed desktop-tray-control-panel-cd1a·2257dacb·2026-12-21·r0) · redesign: full
- * nav: top bar, the wordmark and two tabs · signature: the stream line, the server's state set large beside its address and its one switch · states: loading, empty, error, full · ultraviolet: lavender, night under prefers-color-scheme
+/* Hallmark · shape: app screen · genre: modern-minimal · theme: Graphite amber (deal 1/3, seed desktop-tray-control-panel-cd1a·2257dacb·2026-12-21·r0) · redesign: full
+ * nav: top bar, the wordmark and two tabs · signature: the stream line, the server's state set large beside its address and its one switch · states: loading, empty, error, full · graphite amber: neutral graphite with one amber accent, night under prefers-color-scheme
  * axes: light/geometric-sans/cool · posture: committed · contrast: pass · v2.0.0 */
 /* Hallmark · pre-emit critique: P4 H4 E4 S4 R5 V4 · weakest: S, a settings screen could be anyone's; led with the stream line (the server's real state and address) instead of a logo header over cards */
 /* Hallmark · dropped the server URL link · inside Tauri it navigated the panel window away with no way back; the address is selectable text with a copy action */
@@ -16,8 +16,8 @@
 @font-face { font-family: "Onest"; src: url("/fonts/onest-latin-ext-wght-normal.woff2") format("woff2-variations"); font-weight: 100 900; font-display: swap; unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF; }
 
 :root {
-  --color-warn: oklch(52% 0.13 70);
-  --color-accent-text: var(--color-accent); /* violet as text: lifted in the night colourway to stay readable */
+  --color-warn: oklch(50% 0.11 95);
+  --color-accent-text: oklch(48% 0.12 55); /* amber as text: darkened on light paper, lifted in the night colourway to stay readable */
   --page: 720px;
 }
 
@@ -25,13 +25,13 @@
 @media (prefers-color-scheme: dark) {
   :root {
     color-scheme: dark;
-    --color-paper: oklch(14% 0.02 290); --color-paper-2: oklch(17.5% 0.025 290); --color-paper-3: oklch(21% 0.03 290);
-    --color-ink: oklch(92% 0.04 300); --color-ink-2: oklch(80% 0.05 300); --color-muted: oklch(68% 0.06 300);
-    --color-rule: oklch(28% 0.04 290); --color-rule-2: oklch(44% 0.07 292);
-    --color-accent: oklch(55% 0.25 290); --color-accent-deep: oklch(48% 0.24 290); --color-accent-soft: oklch(36% 0.09 293);
-    --color-accent-ink: oklch(97% 0.01 300); --color-focus: oklch(62% 0.22 290);
-    --color-error: oklch(70% 0.16 27); --color-success: oklch(72% 0.14 150); --color-warn: oklch(78% 0.13 75);
-    --color-accent-text: oklch(74% 0.16 292);
+    --color-paper: oklch(16% 0.008 250); --color-paper-2: oklch(19.5% 0.009 250); --color-paper-3: oklch(23% 0.01 250);
+    --color-ink: oklch(93% 0.006 250); --color-ink-2: oklch(82% 0.008 250); --color-muted: oklch(68% 0.01 250);
+    --color-rule: oklch(29% 0.01 250); --color-rule-2: oklch(44% 0.012 250);
+    --color-accent: oklch(78% 0.15 70); --color-accent-deep: oklch(72% 0.15 65); --color-accent-soft: oklch(34% 0.06 65);
+    --color-accent-ink: oklch(20% 0.02 70); --color-focus: oklch(78% 0.15 70);
+    --color-error: oklch(70% 0.16 27); --color-success: oklch(72% 0.14 150); --color-warn: oklch(86% 0.15 100);
+    --color-accent-text: oklch(80% 0.14 72);
   }
 }
 

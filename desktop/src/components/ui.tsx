@@ -1,4 +1,4 @@
-/** Ultraviolet primitives (DESIGN.md): hairline sections, pill controls, one shared notice line. */
+/** Graphite amber primitives (DESIGN.md): hairline sections, pill controls, one shared notice line. */
 import { createSignal, For, type JSX, type ParentProps, Show, splitProps } from "solid-js";
 
 /** Readable text of whatever a Tauri command rejected with. */

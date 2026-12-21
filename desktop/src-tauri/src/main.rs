@@ -53,11 +53,23 @@ fn handle_tray_menu_event(app: &tauri::AppHandle, id: &str) {
 
 fn main() {
     std::panic::set_hook(Box::new(|info| {
-        let msg = format!("Weylus desktop panic: {}\n", info);
+        let msg = format!(
+            "Weylus desktop panic: {}\n{}\n",
+            info,
+            std::backtrace::Backtrace::force_capture()
+        );
         let path = weylus::config::config_dir()
             .unwrap_or_default()
             .join("weylus-desktop-panic.log");
-        let _ = std::fs::write(path, &msg);
+        // Appends: the first panic poisons the state lock, and later panics would overwrite it.
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = f.write_all(msg.as_bytes());
+        }
         eprintln!("{}", msg);
     }));
 
