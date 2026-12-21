@@ -86,6 +86,15 @@ pub struct Profile {
     pub video: VideoConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monitor: Option<String>,
+    /// Open the shell (installing it if missing) when this device plugs in. Off for a device set
+    /// up in the panel until you turn it on. A profile saved without the field predates the
+    /// setting and keeps the auto-connect it always had.
+    #[serde(default = "auto_connect_legacy")]
+    pub auto_connect: bool,
+}
+
+fn auto_connect_legacy() -> bool {
+    true
 }
 
 impl Profile {
@@ -96,6 +105,7 @@ impl Profile {
             input: Input::Stylus,
             video: VideoConfig::default(),
             monitor: None,
+            auto_connect: false,
         }
     }
 
@@ -106,6 +116,7 @@ impl Profile {
             input: Input::None,
             video: VideoConfig::default(),
             monitor: None,
+            auto_connect: false,
         }
     }
 
@@ -117,6 +128,7 @@ impl Profile {
             input: Input::Pointer,
             video: VideoConfig::default(),
             monitor: None,
+            auto_connect: false,
         }
     }
 
@@ -128,6 +140,7 @@ impl Profile {
             input: Input::Pointer,
             video: VideoConfig::default(),
             monitor: None,
+            auto_connect: false,
         }
     }
 
@@ -166,6 +179,7 @@ impl Profile {
             monitor: (source == Source::Primary)
                 .then(|| s.monitor.clone())
                 .flatten(),
+            auto_connect: self.auto_connect,
         })
     }
 }
@@ -351,10 +365,19 @@ mod tests {
         let json = serde_json::to_string(&profile).unwrap();
         assert_eq!(
             json,
-            r#"{"source":"virtual","input":"none","video":{"width":2560,"height":1440,"fps":90}}"#
+            r#"{"source":"virtual","input":"none","video":{"width":2560,"height":1440,"fps":90},"auto_connect":false}"#
         );
         let back: Profile = serde_json::from_str(&json).unwrap();
         assert_eq!(profile, back);
+    }
+
+    #[test]
+    fn auto_connect_is_off_for_new_profiles_and_kept_for_old_files() {
+        assert!(!Profile::drawing().auto_connect);
+        let old = r#"{"source":"virtual","input":"stylus","video":{"width":2000,"height":1414,"fps":120}}"#;
+        assert!(serde_json::from_str::<Profile>(old).unwrap().auto_connect);
+        let json = serde_json::to_string(&Profile::drawing()).unwrap();
+        assert!(!serde_json::from_str::<Profile>(&json).unwrap().auto_connect);
     }
 
     #[test]
@@ -366,6 +389,7 @@ mod tests {
                 input: Input::Stylus,
                 video: VideoConfig::default(),
                 monitor: None,
+                auto_connect: false,
             }
         );
         assert_eq!(
@@ -375,6 +399,7 @@ mod tests {
                 input: Input::None,
                 video: VideoConfig::default(),
                 monitor: None,
+                auto_connect: false,
             }
         );
         assert_eq!(
@@ -384,6 +409,7 @@ mod tests {
                 input: Input::Pointer,
                 video: VideoConfig::default(),
                 monitor: None,
+                auto_connect: false,
             }
         );
         assert_eq!(
@@ -393,6 +419,7 @@ mod tests {
                 input: Input::Pointer,
                 video: VideoConfig::default(),
                 monitor: None,
+                auto_connect: false,
             }
         );
     }
@@ -436,7 +463,10 @@ mod tests {
         fs::write(ProfileStore::profile_path(&dir, serial), old).unwrap();
         assert_eq!(
             ProfileStore::load_from(&dir, serial),
-            Profile::second_display()
+            Profile {
+                auto_connect: true,
+                ..Profile::second_display()
+            }
         );
 
         fs::write(ProfileStore::profile_path(&dir, serial), "{broken").unwrap();

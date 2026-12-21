@@ -7,12 +7,12 @@
 //!
 //! On each transition of a device to the ready (`device`) state this orchestrates
 //! the zero-touch connect:
-//!   - **known serial** (has a saved [`Profile`]) → reverse tunnel + launch the
-//!     shell in the remembered role. Zero clicks.
-//!   - **unknown serial** (no Profile) → connect anyway defaulting to
-//!     [`Profile::drawing`] (safe: streams the existing primary, no virtual-display
-//!     side effect), and fire a one-time [`DeviceEvent::NewDevice`] prompt event.
-//!     The UI later calls [`resolve_new_device`] to persist the chosen preset.
+//!   - **known serial with `auto_connect` on** → reverse tunnel, install the shell if
+//!     missing, and launch it in the remembered role. Zero clicks.
+//!   - **known serial with `auto_connect` off** → nothing is sent to the device.
+//!   - **unknown serial** (no Profile) → nothing is sent to the device; a one-time
+//!     [`DeviceEvent::NewDevice`] prompt event fires. The UI later calls
+//!     [`resolve_new_device`] to persist the chosen preset and open the shell.
 //!
 //! This module holds **no UI logic** — it exposes a callback of [`DeviceEvent`]s
 //! plus the [`resolve_new_device`] API so the Tauri panel can drive it.
@@ -38,11 +38,11 @@ pub enum DeviceEvent {
     /// A known device (has a saved Profile) came online and was auto-connected
     /// in its remembered role. Carries the serial and a human label.
     Connected { serial: String, label: String },
-    /// An unknown device (no Profile) came online. It was auto-connected with the
-    /// default Drawing preset; the UI should show a one-time
-    /// "New device <label> — [Drawing] [Second Display]" prompt and call
-    /// [`resolve_new_device`] with the choice. Never asked again once resolved.
+    /// An unknown device (no Profile) came online. Nothing was sent to it; the UI shows a
+    /// one-time role prompt and calls [`resolve_new_device`] with the choice.
     NewDevice { serial: String, label: String },
+    /// A known device came online with auto-connect off, so nothing was sent to it.
+    Waiting { serial: String },
     /// A previously-seen device left (unplugged / went offline).
     Disconnected { serial: String },
     /// A device is plugged in but not usable (`unauthorized`/`offline`/no-permissions) — it
@@ -130,12 +130,15 @@ impl DeviceWatcher {
     /// role if the device is reachable. After this the device is "known" and never prompts again.
     pub fn resolve_new_device(&self, serial: &str, preset: &Profile) -> io::Result<()> {
         ProfileStore::save(serial, preset)?;
-        ensure_virtual_display(serial, preset);
-        // The tunnel is already up from auto-connect.
-        if let Err(e) = adb::open_app(serial, &shell_url(&self.config, serial, preset)) {
-            debug!("Re-launch after resolve for {serial} failed (device may be gone): {e}");
-        }
-        Ok(())
+        // Choosing a role is the user asking for the app, so this one may install it.
+        establish_and_launch(&self.config, serial, preset, &self.tunnels)
+    }
+
+    /// Turns opening the shell on plug-in on or off for `serial`, keeping the rest of its profile.
+    pub fn set_auto_connect(&self, serial: &str, on: bool) -> io::Result<()> {
+        let mut profile = ProfileStore::load(serial);
+        profile.auto_connect = on;
+        ProfileStore::save(serial, &profile)
     }
 
     /// Moves every connected device to the current port and access code. Only a shell already in
@@ -311,29 +314,29 @@ fn connect_ready_device(
     serial: &str,
     on_event: &impl Fn(DeviceEvent),
 ) {
-    let known = ProfileStore::exists(serial);
-    let profile = if known {
-        ProfileStore::load(serial)
-    } else {
-        // First contact: default to Drawing (safe, no virtual-display flash).
-        Profile::drawing()
-    };
+    // Nothing reaches a device you have not set up or not turned auto-connect on for: no install
+    // request, no tunnel, no launch. Every adb device you plug in would get them otherwise.
+    if !ProfileStore::exists(serial) {
+        on_event(DeviceEvent::NewDevice {
+            serial: serial.to_string(),
+            label: device_label(serial),
+        });
+        return;
+    }
+    let profile = ProfileStore::load(serial);
+    if !profile.auto_connect {
+        on_event(DeviceEvent::Waiting {
+            serial: serial.to_string(),
+        });
+        return;
+    }
 
     match establish_and_launch(config, serial, &profile, tunnels) {
         Ok(()) => {
-            let label = device_label(serial);
-            if known {
-                on_event(DeviceEvent::Connected {
-                    serial: serial.to_string(),
-                    label,
-                });
-            } else {
-                // Auto-connected with the Drawing default; ask once which role.
-                on_event(DeviceEvent::NewDevice {
-                    serial: serial.to_string(),
-                    label,
-                });
-            }
+            on_event(DeviceEvent::Connected {
+                serial: serial.to_string(),
+                label: device_label(serial),
+            });
         }
         Err(e) => {
             error!("Zero-touch connect failed for {serial}: {e}");

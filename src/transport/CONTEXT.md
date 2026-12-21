@@ -12,7 +12,7 @@
 ## Gotchas & conventions
 - **Windows-focused:** every `adb` `Command` goes through `adb_command()`, which sets `CREATE_NO_WINDOW` (`0x0800_0000`) under `cfg(target_os = "windows")` so adb shell-outs don't flash a console window. Preserve this pattern on any new adb call.
 - Deliberately no Rust adb client crate — behavior matches the user's own `adb` install. `adb` must be on `PATH`.
-- (planned, per BUILD-SPEC) event-driven `adb track-devices` (no Refresh), auto `adb reverse` + shell launch on plug-in, and Profiles keyed by adb serial. Not built today.
+- `watcher.rs` follows `adb track-devices` and connects a device on plug-in only when its Profile has `auto_connect` on. A device with no Profile, or with it off, gets nothing: no install request, no tunnel, no launch. The app is installed on plug-in only for devices with `auto_connect` on, otherwise only when you press **open app** or pick a role in the panel.
 
 ## When you change this
 - Route new adb invocations through `adb_command()`. Run `cargo check`/`fmt`/`test`. Test on Windows with a real device to confirm no console flash.

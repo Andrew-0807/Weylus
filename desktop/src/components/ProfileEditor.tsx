@@ -15,8 +15,9 @@ import {
   onProfileChanged,
   listMonitors,
   getPanelSize,
+  setAutoConnect,
 } from "../api";
-import { Section, Row, Button, Segmented, say, errText } from "./ui";
+import { Section, Row, Button, Segmented, Toggle, say, errText } from "./ui";
 
 const SOURCES: { v: Source; label: string }[] = [
   { v: "primary", label: "Mirror monitor" },
@@ -124,7 +125,7 @@ export function ProfileEditor(props: { device: DeviceInfo }) {
   const applyPreset = (name: string) => {
     const presets = getPresets();
     if (presets[name]) {
-      setLocal({ ...presets[name] });
+      setLocal({ ...presets[name], auto_connect: profile().auto_connect });
       setSaved(false);
       setCustomSaved(false);
       scheduleLiveApply();
@@ -168,6 +169,21 @@ export function ProfileEditor(props: { device: DeviceInfo }) {
         </>
       }
     >
+      <Row label="Open the app when plugged in" sub="Off: nothing is sent to this device until you press open app.">
+        <Toggle
+          label="Open the app when plugged in"
+          checked={profile().auto_connect ?? true}
+          onChange={(on) => {
+            const was = profile().auto_connect;
+            setLocal({ ...profile(), auto_connect: on });
+            setAutoConnect(props.device.serial, on).catch((e) => {
+              setLocal({ ...profile(), auto_connect: was });
+              say(errText(e), false);
+            });
+          }}
+        />
+      </Row>
+
       <Row label="Start from" sub="Fills in the settings below.">
         <For each={Object.keys(getPresets())}>
           {(name) => <Button onClick={() => applyPreset(name)}>{name}</Button>}

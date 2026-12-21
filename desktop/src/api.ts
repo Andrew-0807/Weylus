@@ -21,6 +21,8 @@ export interface Profile {
   input: Input;
   video: VideoConfig;
   monitor?: string;
+  /** Open the app when this device plugs in. */
+  auto_connect?: boolean;
 }
 
 export interface MonitorInfo {
@@ -108,6 +110,8 @@ export const setProfile = (serial: string, profile: Profile) =>
  *  role (watcher::resolve_new_device). Use this from the first-contact prompt. */
 export const resolveNewDevice = (serial: string, preset: Profile) =>
   invoke<void>("resolve_new_device", { serial, preset });
+export const setAutoConnect = (serial: string, on: boolean) =>
+  invoke<void>("set_auto_connect", { serial, on });
 /** The tablet's physical panel size as `[width, height]`, landscape order. */
 export const getPanelSize = (serial: string) =>
   invoke<[number, number]>("get_panel_size", { serial });
