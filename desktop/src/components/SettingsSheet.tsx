@@ -32,6 +32,7 @@ export function SettingsSheet(props: { selectedSerial: string | null }) {
   const [vd, setVd] = createSignal(false);
   const [vdMsg, setVdMsg] = createSignal("");
   const [port, setPort] = createSignal(1701);
+  let portTimer: ReturnType<typeof setTimeout> | undefined;
   const [code, setCode] = createSignal("");
   const [quality, setQ] = createSignal<QualitySettings | null>(null);
   const [barrier, setBarrier] = createSignal<BarrierStatus | null>(null);
@@ -149,8 +150,17 @@ export function SettingsSheet(props: { selectedSerial: string | null }) {
             max="65535"
             class="field field--num num"
             value={port()}
-            onInput={(e) => setPort(Number(e.currentTarget.value))}
-            onChange={() => setWebPort(port()).then(() => say("port saved"), (e) => say(errText(e), false))}
+            onInput={(e) => {
+              const p = Number(e.currentTarget.value);
+              setPort(p);
+              // Saved on a typing pause: `change` never fires if the window is hidden or the app quit first.
+              clearTimeout(portTimer);
+              if (Number.isInteger(p) && p >= 1024 && p <= 65535)
+                portTimer = setTimeout(
+                  () => setWebPort(p).then(() => say("port saved"), (e) => say(errText(e), false)),
+                  700,
+                );
+            }}
           />
         </Row>
         <Row label="Access code" sub="Leave blank to let any tablet connect." for="code">
