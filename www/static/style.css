@@ -1013,7 +1013,7 @@ select:focus-visible, select#window:focus-visible { outline: none; box-shadow: v
 }
 .standby-overlay--animated {
   background:
-    radial-gradient(circle at 50% 48%, rgba(28, 38, 66, 0.42), #05070c 58%, #000 100%);
+    radial-gradient(circle at 50% 48%, #0c101c, #05070c 58%, #000 100%);
 }
 .standby-overlay--animated .standby-overlay__aura {
   display: block;

@@ -46,6 +46,9 @@ impl Drop for ActiveClient {
 }
 
 const EFFECTIVE_INFINITY: Duration = Duration::from_secs(3600 * 24 * 365 * 200);
+/// How often an idle video thread wakes to check host standby.
+#[cfg(target_os = "windows")]
+const STANDBY_POLL: Duration = Duration::from_millis(500);
 
 /// Time between two frames. The rate comes from the client; 0 or less means "no frames", and the
 /// clamp keeps extreme values from overflowing `Duration` or removing the frame cap.
@@ -430,6 +433,7 @@ fn handle_video<S: WeylusSender + Clone + 'static>(
     let mut frame_duration = EFFECTIVE_INFINITY;
     let mut next_deadline = Instant::now();
     let mut paused = false;
+    #[cfg(target_os = "windows")]
     let mut last_standby_sent: Option<bool> = None;
     // Zero-copy GPU path (docs/gpu-zero-copy-plan.md): true when the recorder shares a D3D11
     // device and no downscaling is needed, so we hand nvenc GPU textures instead of CPU pixels.
@@ -446,12 +450,12 @@ fn handle_video<S: WeylusSender + Clone + 'static>(
         // wait) is what parks the thread, keeping CPU near zero. The `next_deadline` gate is the
         // frame-rate cap: capture never runs more often than `frame_duration`.
         let now = Instant::now();
-        let wait = if paused || recorder.is_none() || frame_duration == EFFECTIVE_INFINITY {
+        let idle = paused || recorder.is_none() || frame_duration == EFFECTIVE_INFINITY;
+        let wait = if idle {
+            // An idle stream still wakes to report host standby changes to the client.
             #[cfg(target_os = "windows")]
-            if last_standby_sent == Some(true) {
-                Duration::from_millis(500)
-            } else {
-                EFFECTIVE_INFINITY
+            {
+                STANDBY_POLL
             }
             #[cfg(not(target_os = "windows"))]
             EFFECTIVE_INFINITY
@@ -555,14 +559,14 @@ fn handle_video<S: WeylusSender + Clone + 'static>(
 
         #[cfg(target_os = "windows")]
         {
-            let standby = host_standby_active();
+            let standby = crate::host_power::host_standby_active();
             if last_standby_sent != Some(standby) {
                 last_standby_sent = Some(standby);
                 send_message(&mut sender, MessageOutbound::HostStandby(standby));
             }
         }
 
-        if paused {
+        if idle {
             continue;
         }
 
@@ -985,123 +989,6 @@ mod backpressure_tests {
             .unwrap();
         assert_eq!(sender.queued(), 2);
     }
-}
-
-#[cfg(target_os = "windows")]
-static HOST_STANDBY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Starts a single process-wide Windows power-event watcher (suspend/resume + display off/on)
-/// and returns the current standby state.
-#[cfg(target_os = "windows")]
-fn host_standby_active() -> bool {
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    STARTED.call_once(|| {
-        std::thread::spawn(|| unsafe {
-            use std::mem::{size_of, zeroed};
-            use std::ptr;
-            use std::sync::atomic::Ordering;
-            use winapi::shared::guiddef::GUID;
-            use winapi::shared::minwindef::{LPARAM, LRESULT, UINT, WPARAM};
-            use winapi::shared::windef::HWND;
-            use winapi::um::libloaderapi::GetModuleHandleW;
-            use winapi::um::winuser::{
-                CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW,
-                TranslateMessage, HWND_MESSAGE, MSG, WNDCLASSW,
-            };
-
-            const WM_POWERBROADCAST: UINT = 0x0218;
-            const PBT_APMSUSPEND: WPARAM = 0x0004;
-            const PBT_APMRESUMESUSPEND: WPARAM = 0x0007;
-            const PBT_APMRESUMEAUTOMATIC: WPARAM = 0x0012;
-            const PBT_POWERSETTINGCHANGE: WPARAM = 0x8013;
-
-            #[repr(C)]
-            struct PowerBroadcastSetting {
-                power_setting: GUID,
-                data_length: u32,
-                data: [u8; 1],
-            }
-
-            // GUID_CONSOLE_DISPLAY_STATE {6FE69556-704A-47A0-8F24-C28D936FDA47}
-            const GUID_CONSOLE_DISPLAY_STATE: GUID = GUID {
-                Data1: 0x6FE6_9556,
-                Data2: 0x704A,
-                Data3: 0x47A0,
-                Data4: [0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47],
-            };
-
-            extern "system" {
-                fn RegisterPowerSettingNotification(
-                    h_recipient: HWND,
-                    power_setting_guid: *const GUID,
-                    flags: u32,
-                ) -> *mut winapi::ctypes::c_void;
-            }
-
-            unsafe extern "system" fn wnd_proc(
-                hwnd: HWND,
-                msg: UINT,
-                wparam: WPARAM,
-                lparam: LPARAM,
-            ) -> LRESULT {
-                if msg == WM_POWERBROADCAST {
-                    match wparam {
-                        PBT_APMSUSPEND => HOST_STANDBY.store(true, Ordering::Relaxed),
-                        PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC => {
-                            HOST_STANDBY.store(false, Ordering::Relaxed)
-                        }
-                        PBT_POWERSETTINGCHANGE if lparam != 0 => {
-                            let pbs = &*(lparam as *const PowerBroadcastSetting);
-                            if pbs.data_length >= 4 {
-                                let state = *(pbs.data.as_ptr() as *const u32);
-                                // 0 = display off, 1 = on, 2 = dimmed
-                                HOST_STANDBY.store(state == 0, Ordering::Relaxed);
-                            }
-                        }
-                        _ => {}
-                    }
-                    return 1;
-                }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-
-            let class_name: Vec<u16> = "WeylusPowerWatcher\0".encode_utf16().collect();
-            let hinst = GetModuleHandleW(ptr::null());
-            let mut wc: WNDCLASSW = zeroed();
-            wc.lpfnWndProc = Some(wnd_proc);
-            wc.hInstance = hinst;
-            wc.lpszClassName = class_name.as_ptr();
-            RegisterClassW(&wc);
-
-            let hwnd = CreateWindowExW(
-                0,
-                class_name.as_ptr(),
-                class_name.as_ptr(),
-                0,
-                0,
-                0,
-                0,
-                0,
-                HWND_MESSAGE,
-                ptr::null_mut(),
-                hinst,
-                ptr::null_mut(),
-            );
-            if hwnd.is_null() {
-                warn!("Failed to create power watcher window; host standby detection disabled.");
-                return;
-            }
-            let _ = RegisterPowerSettingNotification(hwnd, &GUID_CONSOLE_DISPLAY_STATE, 0);
-
-            let mut msg: MSG = zeroed();
-            while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-            let _ = size_of::<PowerBroadcastSetting>();
-        });
-    });
-    HOST_STANDBY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(target_os = "windows")]

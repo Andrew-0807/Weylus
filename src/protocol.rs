@@ -315,4 +315,11 @@ mod tests {
             serde_json::from_str(&format!(r#"{{{base},"restore_cursor":true}}"#)).unwrap();
         assert_eq!(restore_true.restore_cursor, Some(true));
     }
+
+    // ts/lib.ts reads this as `msg["HostStandby"]`.
+    #[test]
+    fn host_standby_wire_shape() {
+        let json = serde_json::to_string(&MessageOutbound::HostStandby(true)).unwrap();
+        assert_eq!(json, r#"{"HostStandby":true}"#);
+    }
 }
