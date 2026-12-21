@@ -1,4 +1,4 @@
-# 0013: Opt-in auto-connect per device
+# 0014: Opt-in auto-connect per device
 
 Date: 2026-12-21
 
